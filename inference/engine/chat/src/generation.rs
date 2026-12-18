@@ -170,5 +170,6 @@ pub fn generation_options(
         method: limits.method.resolve(sampling),
         end_of_generation: controls.end_of_generation,
         reasoning_budget,
+        logprobs: controls.logprobs,
     })
 }

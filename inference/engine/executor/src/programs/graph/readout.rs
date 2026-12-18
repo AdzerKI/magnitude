@@ -31,8 +31,8 @@ use magnitude_family_contracts::{
 };
 use magnitude_kernels::{
     feature_rows, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
-    readout_planes_rows, readout_project_rows, readout_refine_rows, readout_top_rows, sample_rows,
-    selection_notice, shape_rows, token_confidence,
+    feature_copy, readout_planes_rows, readout_project_rows, readout_refine_rows, readout_top_rows,
+    sample_rows, selection_logprobs, selection_notice, shape_rows, token_confidence,
 };
 #[cfg(test)]
 use seismic::NativeGraphMetadata;
@@ -89,10 +89,8 @@ pub(crate) enum ReadoutKind {
     },
 }
 
-/// What a selecting graph projects, and reads out beside its selections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SelectionForm {
-    /// The full projection's logits.
     Exact,
     /// A progressive head through its certified levels
     /// (`readout_top_rows`, `readout_refine_rows`, `readout_exact_rows`):
@@ -101,14 +99,9 @@ pub(crate) enum SelectionForm {
     /// unpenalized and uncut (shaping is a temperature at most), and no row
     /// reads its logits on the host.
     Certified,
-    /// The full projection's logits, and each selection's log-probabilities
-    /// under them as projected (`selection_logprobs`): a shaped graph shapes
-    /// and samples a copy of the logits.
     Logprobs,
 }
 
-/// Whether `backend` declares the selections' log-probabilities
-/// (`selection_logprobs`), which `Logprobs` selections read out.
 pub(crate) fn reads_logprobs(backend: BackendName) -> bool {
     use seismic::EntryContract;
     selection_logprobs::Entry::contract_node_shape(backend).is_ok()
@@ -534,6 +527,13 @@ pub(crate) struct PreparedSelection {
     pub selected: WorkflowTensor,
     /// The step's token rows, in a selecting class of a fronting load.
     pub token_rows: Option<TokenRowPorts>,
+    pub logprobs: Option<SelectionLogprobsOutputs>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SelectionLogprobsOutputs {
+    pub tokens: WorkflowTensor,
+    pub logprobs: WorkflowTensor,
 }
 
 #[derive(Clone)]
@@ -592,6 +592,7 @@ pub struct PreparedTargetReadoutGraphs {
     chunk_family: NativeGraphFamily,
     max_projected_rows: usize,
     certified_classes: Vec<u64>,
+    reads_logprobs: bool,
 }
 
 pub(crate) struct BoundTargetReadoutGraphs {
@@ -641,17 +642,18 @@ fn load_certified_rows(limits: ResourceLimits, head: HeadPlans<'_>) -> u64 {
 }
 
 fn qualified_readout_classes(
+    backend: BackendName,
     limits: ResourceLimits,
     head: HeadPlans<'_>,
 ) -> Result<Vec<ReadoutClass>, String> {
     Ok(
-        readout_classes(limits, load_certified_rows(limits, head))?
+        readout_classes(limits, load_certified_rows(limits, head), reads_logprobs(backend))?
             .into_iter()
             .filter(|class| {
                 !matches!(
                     class.kind,
                     ReadoutKind::Selection {
-                        certified: true,
+                        form: SelectionForm::Certified,
                         ..
                     }
                 ) || head.certifies(class.selected)
@@ -669,6 +671,7 @@ fn qualified_readout_classes(
 fn readout_classes(
     limits: ResourceLimits,
     certified_rows: u64,
+    logprobs: bool,
 ) -> Result<Vec<ReadoutClass>, String> {
     let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
     if row_classes.is_empty() {
@@ -712,7 +715,7 @@ fn readout_classes(
                             selected,
                             kind: ReadoutKind::Selection {
                                 shaped: false,
-                                certified: false,
+                                form: SelectionForm::Exact,
                             },
                         });
                     }
@@ -720,9 +723,11 @@ fn readout_classes(
             } else {
                 for selected in ladder((outputs as usize).min(limits.max_selected_rows)) {
                     let certifying = selected <= certified_rows;
-                    for certified in [false, true] {
-                        if certified && !certifying {
-                            continue;
+                    for form in [SelectionForm::Exact, SelectionForm::Certified, SelectionForm::Logprobs] {
+                        match form {
+                            SelectionForm::Certified if !certifying => continue,
+                            SelectionForm::Logprobs if !logprobs => continue,
+                            _ => {}
                         }
                         for shaped in [false, true] {
                             classes.push(ReadoutClass {
@@ -730,7 +735,7 @@ fn readout_classes(
                                 outputs,
                                 projected: selected,
                                 selected,
-                                kind: ReadoutKind::Selection { shaped, certified },
+                                kind: ReadoutKind::Selection { shaped, form },
                             });
                         }
                     }
@@ -809,6 +814,7 @@ impl PreparedTargetReadoutGraphs {
                 .map(|rows| rows as u64)
                 .filter(|&rows| head.certifies(rows) && !exports_logits(limits))
                 .collect(),
+            reads_logprobs: reads_logprobs(device.backend()) && !exports_logits(limits),
         })
     }
 
@@ -836,6 +842,10 @@ impl PreparedTargetReadoutGraphs {
 
     pub(crate) fn certifies(&self, rows: u64) -> bool {
         self.certified_classes.contains(&rows)
+    }
+
+    pub(crate) fn reads_logprobs(&self) -> bool {
+        self.reads_logprobs
     }
 
     pub(crate) fn bind_weights(
@@ -1061,6 +1071,7 @@ impl PreparedTargetReadoutGraph {
                 entries,
                 (&target.shape, &target.sample),
                 token_copy,
+                target.logprobs.as_ref().map(|kernels| (&kernels.logprobs, &kernels.copy)),
                 geometry,
                 (stored, weights),
                 class,
@@ -1742,6 +1753,10 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         G::Binding<'a, sample_rows::Entry>,
     ),
     token_copy: Option<G::Binding<'a, selection_notice::Entry>>,
+    logprobs: Option<(
+        G::Binding<'a, selection_logprobs::Entry>,
+        G::Binding<'a, feature_copy::Entry>,
+    )>,
     geometry: &Decoder,
     (plans, weights): (StoredHead, &(impl PlannedWeights + ?Sized)),
     class: ReadoutClass,
@@ -1773,7 +1788,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
     let certified = matches!(
         class.kind,
         ReadoutKind::Selection {
-            certified: true,
+            form: SelectionForm::Certified,
             ..
         }
     );
@@ -1841,7 +1856,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         graph.export(&logits)?;
     }
     let exported = export.then(|| logits.clone());
-    let ReadoutKind::Selection { shaped, .. } = class.kind else {
+    let ReadoutKind::Selection { shaped, form } = class.kind else {
         return Ok(Projected {
             graph,
             projection: PreparedProjection {
@@ -1857,23 +1872,71 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         Some(certified) => certified.selecting,
         None => selection_inputs(&mut graph, sampler, &selected, &vocabulary)?,
     };
-    let mut result = graph.local_for(
-        sampler,
-        "result",
-        &[("M", selected.clone()), ("V", vocabulary.clone())],
-    )?;
-    let mut leading = logits.slice_leading(0, &selected);
+    let sample_dims = [("M", selected.clone()), ("V", vocabulary.clone())];
+    let mut result = graph.local_for(sampler, "result", &sample_dims)?;
+    let leading = logits.slice_leading(0, &selected);
+    let logprobs = match (form, logprobs) {
+        (SelectionForm::Logprobs, None) => {
+            return Err("a logprobs selection has no logprobs kernels".into());
+        }
+        (SelectionForm::Logprobs, Some(entries)) => Some(entries),
+        _ => None,
+    };
+    let mut sampled = match logprobs {
+        Some((_, copy)) if shaped => {
+            let copy_dims = [("M", selected.clone()), ("D", vocabulary.clone())];
+            let mut out = graph.local_for(copy, "out", &copy_dims)?;
+            graph.enqueue::<feature_copy::Entry>(
+                copy,
+                &copy_dims,
+                feature_copy::WorkflowArgs {
+                    input: (&leading).into(),
+                    out: out.tensor_mut().into(),
+                },
+            )?;
+            out.tensor().slice_leading(0, &selected)
+        }
+        _ => leading.clone(),
+    };
     let ports = sample(
         &mut graph,
         shape,
         sampler,
         &vocabulary,
-        &mut leading,
+        &mut sampled,
         &selected,
         shaped,
         inputs,
         result.tensor_mut().into(),
     )?;
+    let logprobs = match logprobs {
+        None => None,
+        Some((entry, _)) => {
+            let dims = [
+                ("M", selected.clone()),
+                ("V", vocabulary.clone()),
+                ("K", Dim::from(crate::TOP_LOGPROBS as u64)),
+            ];
+            let mut tokens = graph.local_for(entry, "tokens", &dims)?;
+            let mut values = graph.local_for(entry, "logprobs", &dims)?;
+            graph.enqueue::<selection_logprobs::Entry>(
+                entry,
+                &dims,
+                selection_logprobs::WorkflowArgs {
+                    logits: (&leading).into(),
+                    selection: result.tensor().into(),
+                    tokens: tokens.tensor_mut().into(),
+                    logprobs: values.tensor_mut().into(),
+                },
+            )?;
+            graph.export(tokens.tensor())?;
+            graph.export(values.tensor())?;
+            Some(SelectionLogprobsOutputs {
+                tokens: tokens.tensor().clone(),
+                logprobs: values.tensor().clone(),
+            })
+        }
+    };
     // The step's token rows, copied out of the bound rows so they are held
     // as long as the selection is.
     let token_rows = match token_copy {
@@ -1904,6 +1967,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                 ports,
                 selected,
                 token_rows,
+                logprobs,
             }),
         },
     })
@@ -2027,11 +2091,14 @@ fn checked_readout_class_draft<G: ElementBoundDraft, W: PlannedWeights + ?Sized>
         },
     };
     let sample_elements: [(&str, Element); 0] = [];
+    let copy_elements = [("A", Element::f32())];
     Ok(head_topology(
         prefix.graph,
         entries,
         (G::bind(&sample_elements[..]), G::bind(&sample_elements[..])),
         token_rows.then(|| G::bind(&sample_elements[..])),
+        matches!(class.kind, ReadoutKind::Selection { form: SelectionForm::Logprobs, .. })
+            .then(|| (G::bind(&sample_elements[..]), G::bind(&copy_elements[..]))),
         geometry,
         (head, weights),
         class,
@@ -2154,7 +2221,7 @@ pub(crate) fn checked_readout_storage_with_undrafted(
 > {
     let norm = target_readout_norm(load, geometry)?;
     let head = HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)?;
-    let qualified = qualified_readout_classes(limits, head)?;
+    let qualified = qualified_readout_classes(backend, limits, head)?;
     let (mut regimes, mut classes): (BTreeMap<SourcedRegime, SizingOutline>, Vec<_>) =
         (BTreeMap::new(), Vec::new());
     for source in readout_sources(load) {
@@ -2254,7 +2321,7 @@ fn summarize_readout_regimes(
         .find_map(|(&(fuses, (kind, _, chunk)), outline)| {
             (!fuses
                 && !chunk
-                && kind == ReadoutKind::Selection { shaped: false, certified: false })
+                && kind == ReadoutKind::Selection { shaped: false, form: SelectionForm::Exact })
             .then_some(outline)
         })
         .or_else(|| {
@@ -2320,7 +2387,7 @@ fn load_readout_regimes<'p, L: Certified>(
     head: HeadPlans<'_>,
     limits: ResourceLimits,
 ) -> Result<(BTreeMap<SourcedRegime, L>, Vec<(ReadoutSource<'p>, ReadoutClass)>), GraphError> {
-    let qualified = qualified_readout_classes(limits, head)?;
+    let qualified = qualified_readout_classes(backend, limits, head)?;
     let (mut regimes, mut classes) = (BTreeMap::new(), Vec::new());
     for source in readout_sources(load) {
         let source_classes = source.classes(qualified.clone());
@@ -2355,7 +2422,7 @@ fn load_readout_sizing_regimes<'p>(
     head: HeadPlans<'_>,
     limits: ResourceLimits,
 ) -> Result<(BTreeMap<SourcedRegime, SizingOutline>, Vec<(ReadoutSource<'p>, ReadoutClass)>, usize), GraphError> {
-    let qualified = qualified_readout_classes(limits, head)?;
+    let qualified = qualified_readout_classes(backend, limits, head)?;
     let (mut regimes, mut classes, mut drafts) = (BTreeMap::new(), Vec::new(), 0usize);
     for source in readout_sources(load) {
         let source_classes = source.classes(qualified.clone());
@@ -2446,7 +2513,7 @@ fn certify_readout_regimes<L: Certified>(
     source: ReadoutSource<'_>,
     limits: ResourceLimits,
 ) -> Result<BTreeMap<ReadoutRegime, L>, GraphError> {
-    let source_classes = source.classes(qualified_readout_classes(limits, head)?);
+    let source_classes = source.classes(qualified_readout_classes(backend, limits, head)?);
     certify_readout_regimes_by(
         backend,
         geometry,

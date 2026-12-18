@@ -120,7 +120,8 @@ fn stage_outcome(
         );
     }
     let features = common_features(rows, features_required)?;
-    round.prepare_round_transition(request, &samples, guesses.clone(), features, reader)
+    let logprobs = forward.selection_logprobs(rows)?;
+    round.prepare_round_transition(request, &samples, logprobs, guesses.clone(), features, reader)
 }
 
 /// A forward may attach one aggregate `[rows, D]` lease to exactly one row, or
@@ -188,6 +189,7 @@ mod tests {
             shaping: Shaping { temperature: 0.0, ..Default::default() },
             seed: 42,
             forced_quantum: 4,
+            logprobs: false,
             method: MethodChoice::Mtp { proposals: 3 },
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,

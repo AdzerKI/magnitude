@@ -79,6 +79,7 @@ fn options() -> Options {
         },
         seed: 42,
         forced_quantum: 4,
+        logprobs: false,
         method: MethodChoice::Plain,
         end_of_generation: EndOfGeneration::Stop,
         reasoning_budget: None,

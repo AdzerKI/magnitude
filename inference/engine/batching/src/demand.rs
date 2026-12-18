@@ -24,8 +24,6 @@ impl Demand {
     /// computes them on device, so combining both absorbs into [`Self::FEATURES`]
     /// and [`Self::from_bits`] rejects the dual-bit encoding.
     pub const DEVICE_FEATURES: Self = Self(1 << 4);
-    /// Publish the selection's log-probabilities. Only a selecting row reads
-    /// them out: [`Self::from_bits`] rejects it without [`Self::SELECT`].
     pub const LOGPROBS: Self = Self(1 << 5);
     /// Every representable bit combined (`FEATURES` subsumes `DEVICE_FEATURES`).
     pub const ALL: Self = Self(
