@@ -1,5 +1,5 @@
 use magnitude_kernels::{
-    conditioning_overlay, copy_rows, feature_copy, sample_rows, selection_logprobs,
+    conditioning_overlay, copy_rows, draft_top_k, feature_copy, sample_rows, selection_logprobs,
     selection_notice, shape_rows, token_confidence,
 };
 use seismic::NativeKernel;
@@ -27,6 +27,7 @@ pub struct GlueKernels {
 
 #[derive(Clone, Debug)]
 pub(crate) struct LogprobsKernels {
+    pub top: NativeKernel<draft_top_k::Entry>,
     pub logprobs: NativeKernel<selection_logprobs::Entry>,
     pub copy: NativeKernel<feature_copy::Entry>,
 }

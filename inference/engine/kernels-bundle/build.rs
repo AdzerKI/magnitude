@@ -260,11 +260,6 @@ const TREE_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "the list spans' one predicate and row walk, shared by the CPU's attention, pooled-row, indexer and candidate entries; the GPU bodies keep theirs in `lib/indexer/indexer`, beside the lane helpers that walk them",
     ),
     (
-        "lib/core/top_k",
-        &[BackendName::Cpu],
-        "a row's K highest entries in one pass, shared by the CPU's `draft_top_k` and `selection_logprobs`; the GPU bodies select by partition and merge in their entries",
-    ),
-    (
         "lib/core/flat",
         &[BackendName::Cpu],
         "the split of a launch's rows, flattened, into equal spans over the pool's participants, shared by the CPU's sampling and shaping entries; the GPU bodies split their rows by threadgroup",

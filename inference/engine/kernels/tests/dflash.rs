@@ -397,7 +397,7 @@ fn token_confidence_is_the_selected_probability(device: &Device) {
     }
 }
 
-fn selection_logprobs_are_the_selection_and_top_tokens_under_the_row(device: &Device) {
+fn selection_logprobs_are_the_selection_and_top_under_the_row(device: &Device) {
     let charges = seismic::Charges::tally(device);
     let implementation = selection_logprobs::native_implementation(device)
         .unwrap()
@@ -434,11 +434,19 @@ fn selection_logprobs_are_the_selection_and_top_tokens_under_the_row(device: &De
         &i32_bytes(&selection_values),
     )
     .unwrap();
-    let mut tokens = Tensor::from_host(
+    let ranked = (0..rows)
+        .map(|row| {
+            let line = &logit_values[row * vocabulary..][..vocabulary];
+            let mut ranked = (0..vocabulary).collect::<Vec<_>>();
+            ranked.sort_by(|&a, &b| line[b].total_cmp(&line[a]).then(a.cmp(&b)));
+            ranked[..top].iter().map(|&token| line[token]).collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let top_values = Tensor::from_host(
         &charges,
-        Element::i32(),
+        Element::f32(),
         &[rows as u64, top as u64],
-        &i32_bytes(&vec![-1; rows * top]),
+        &f32_bytes(&ranked.concat()),
     )
     .unwrap();
     let mut logprobs = Tensor::from_host(
@@ -452,16 +460,10 @@ fn selection_logprobs_are_the_selection_and_top_tokens_under_the_row(device: &De
         .call(&charges, selection_logprobs::Args {
             logits: &logits,
             selection: &selection,
-            tokens: &mut tokens,
+            top: &top_values,
             logprobs: &mut logprobs,
         })
         .unwrap();
-    let tokens = tokens
-        .read_to_host()
-        .unwrap()
-        .chunks_exact(4)
-        .map(|word| i32::from_le_bytes(word.try_into().unwrap()))
-        .collect::<Vec<_>>();
     let logprobs = logprobs
         .read_to_host()
         .unwrap()
@@ -472,17 +474,13 @@ fn selection_logprobs_are_the_selection_and_top_tokens_under_the_row(device: &De
         let line = &logit_values[row * vocabulary..][..vocabulary];
         let maximum = line.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let normalizer = maximum + line.iter().map(|logit| (logit - maximum).exp()).sum::<f32>().ln();
-        let mut ranked = (0..vocabulary).collect::<Vec<_>>();
-        ranked.sort_by(|&a, &b| line[b].total_cmp(&line[a]).then(a.cmp(&b)));
-        let expected_tokens = ranked[..top].iter().map(|&token| token as i32).collect::<Vec<_>>();
-        assert_eq!(&tokens[row * top..][..top], expected_tokens, "selection_logprobs row {row} tokens");
         let selected = if row == 2 {
             f32::NEG_INFINITY
         } else {
             line[89 * row] - normalizer
         };
         let expected = std::iter::once(selected)
-            .chain(ranked[..top].iter().map(|&token| line[token] - normalizer))
+            .chain(ranked[row].iter().map(|&logit| logit - normalizer))
             .collect::<Vec<_>>();
         for (rank, (actual, expected)) in logprobs[row * (top + 1)..][..top + 1].iter().zip(&expected).enumerate() {
             assert!(
@@ -504,7 +502,7 @@ fn entries_match_on(device: &Device) {
 fn dflash_entries_match_the_host_model_on_cpu() {
     for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
         entries_match_on(&device);
-        selection_logprobs_are_the_selection_and_top_tokens_under_the_row(&device);
+        selection_logprobs_are_the_selection_and_top_under_the_row(&device);
     }
 }
 

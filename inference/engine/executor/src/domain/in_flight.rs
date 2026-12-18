@@ -566,7 +566,7 @@ pub(crate) fn decode_logprobs(
     rows: usize,
 ) -> Result<Vec<crate::SelectionLogprobs>, String> {
     let top = crate::TOP_LOGPROBS;
-    if tokens.len() < rows * top * 4 || logprobs.len() < rows * (top + 1) * 4 {
+    if tokens.len() < rows * top * 8 || logprobs.len() < rows * (top + 1) * 4 {
         return Err("selection log-probability byte count is short of its rows".into());
     }
     let word = |bytes: &[u8], index: usize| -> [u8; 4] {
@@ -579,7 +579,7 @@ pub(crate) fn decode_logprobs(
                 selected: values(0),
                 top: (0..top)
                     .map(|rank| {
-                        let token = i32::from_le_bytes(word(tokens, row * top + rank));
+                        let token = i32::from_le_bytes(word(tokens, (row * top + rank) * 2));
                         Ok((
                             crate::TokenId(
                                 u32::try_from(token).map_err(|_| "a top log-probability token is negative")?,

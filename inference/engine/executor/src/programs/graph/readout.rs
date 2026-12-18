@@ -30,7 +30,7 @@ use magnitude_family_contracts::{
     Decoder, ExitNorm, ProgressiveCodeDepth, ProgressivePlane, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    feature_rows, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
+    draft_top_k, feature_rows, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
     feature_copy, readout_planes_rows, readout_project_rows, readout_refine_rows, readout_top_rows,
     sample_rows, selection_logprobs, selection_notice, shape_rows, token_confidence,
 };
@@ -1075,7 +1075,7 @@ impl PreparedTargetReadoutGraph {
                 entries,
                 (&target.shape, &target.sample),
                 token_copy,
-                target.logprobs.as_ref().map(|kernels| (&kernels.logprobs, &kernels.copy)),
+                target.logprobs.as_ref().map(|kernels| (&kernels.top, &kernels.logprobs, &kernels.copy)),
                 geometry,
                 (stored, weights),
                 class,
@@ -1758,6 +1758,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
     ),
     token_copy: Option<G::Binding<'a, selection_notice::Entry>>,
     logprobs: Option<(
+        G::Binding<'a, draft_top_k::Entry>,
         G::Binding<'a, selection_logprobs::Entry>,
         G::Binding<'a, feature_copy::Entry>,
     )>,
@@ -1887,7 +1888,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         _ => None,
     };
     let mut sampled = match logprobs {
-        Some((_, copy)) if shaped => {
+        Some((_, _, copy)) if shaped => {
             let copy_dims = [("M", selected.clone()), ("D", vocabulary.clone())];
             let mut out = graph.local_for(copy, "out", &copy_dims)?;
             graph.enqueue::<feature_copy::Entry>(
@@ -1915,13 +1916,23 @@ fn head_topology<'a, G: GraphDraft + 'a>(
     )?;
     let logprobs = match logprobs {
         None => None,
-        Some((entry, _)) => {
+        Some((top_k, entry, _)) => {
             let dims = [
                 ("M", selected.clone()),
                 ("V", vocabulary.clone()),
                 ("K", Dim::from(crate::TOP_LOGPROBS as u64)),
             ];
-            let mut tokens = graph.local_for(entry, "tokens", &dims)?;
+            let mut candidates = graph.local_for(top_k, "candidates", &dims)?;
+            let mut top = graph.local_for(top_k, "unary", &dims)?;
+            graph.enqueue::<draft_top_k::Entry>(
+                top_k,
+                &dims,
+                draft_top_k::WorkflowArgs {
+                    logits: (&leading).into(),
+                    candidates: candidates.tensor_mut().into(),
+                    unary: top.tensor_mut().into(),
+                },
+            )?;
             let mut values = graph.local_for(entry, "logprobs", &dims)?;
             graph.enqueue::<selection_logprobs::Entry>(
                 entry,
@@ -1929,14 +1940,14 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                 selection_logprobs::WorkflowArgs {
                     logits: (&leading).into(),
                     selection: result.tensor().into(),
-                    tokens: tokens.tensor_mut().into(),
+                    top: top.tensor().into(),
                     logprobs: values.tensor_mut().into(),
                 },
             )?;
-            graph.export(tokens.tensor())?;
+            graph.export(candidates.tensor())?;
             graph.export(values.tensor())?;
             Some(SelectionLogprobsOutputs {
-                tokens: tokens.tensor().clone(),
+                tokens: candidates.tensor().clone(),
                 logprobs: values.tensor().clone(),
             })
         }
@@ -2102,7 +2113,7 @@ fn checked_readout_class_draft<G: ElementBoundDraft, W: PlannedWeights + ?Sized>
         (G::bind(&sample_elements[..]), G::bind(&sample_elements[..])),
         token_rows.then(|| G::bind(&sample_elements[..])),
         matches!(class.kind, ReadoutKind::Selection { form: SelectionForm::Logprobs, .. })
-            .then(|| (G::bind(&sample_elements[..]), G::bind(&copy_elements[..]))),
+            .then(|| (G::bind(&sample_elements[..]), G::bind(&sample_elements[..]), G::bind(&copy_elements[..]))),
         geometry,
         (head, weights),
         class,

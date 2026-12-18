@@ -1004,14 +1004,15 @@ impl<'a> Preparation<'a> {
                 },
             )?,
             logprobs: match crate::programs::graph::readout::reads_logprobs(self.spec.backend()) {
-                true => fixed!(self.spec, selection_logprobs, "fixed")
+                true => fixed!(self.spec, draft_top_k, "logprobs")
+                    .zip(fixed!(self.spec, selection_logprobs, "fixed"))
                     .zip(fixed!(
                         self.spec,
                         feature_copy,
                         "logits",
                         feature_copy::Elements { A: Element::f32() }
                     ))
-                    .map(|(logprobs, copy)| super::glue::LogprobsKernels { logprobs, copy }),
+                    .map(|((top, logprobs), copy)| super::glue::LogprobsKernels { top, logprobs, copy }),
                 false => None,
             },
             // Every drafter's proposals, a fronting load's head's among
