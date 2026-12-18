@@ -238,7 +238,7 @@ mod tests {
         assert!(chained.round_forward().chain.is_some());
         lower_round(&chained, request, 17, None).unwrap();
         let chained_outcome = Outcome::Forward {
-            rows: vec![RowResult { selected: Some(selected(11)), features: None, logits: None }],
+            rows: vec![RowResult { selected: Some(selected(11)), features: None, logits: None, logprobs: None }],
             guesses: vec![Guess { token: TokenId(12), kind: GuessKind::Chained }],
         };
         let transition = stage_outcome(&chained, &mut reader, request, &chained_outcome)
@@ -252,8 +252,8 @@ mod tests {
         assert!(verify.round_forward().chain.is_none());
         let verify_no_lease = Outcome::Forward {
             rows: vec![
-                RowResult { selected: Some(selected(12)), features: None, logits: None },
-                RowResult { selected: Some(selected(13)), features: None, logits: None },
+                RowResult { selected: Some(selected(12)), features: None, logits: None, logprobs: None },
+                RowResult { selected: Some(selected(13)), features: None, logits: None, logprobs: None },
             ],
             guesses: Vec::new(),
         };
@@ -263,8 +263,8 @@ mod tests {
         );
         let verify_with_lease = Outcome::Forward {
             rows: vec![
-                RowResult { selected: Some(selected(12)), features: Some(lease(2)), logits: None },
-                RowResult { selected: Some(selected(13)), features: None, logits: None },
+                RowResult { selected: Some(selected(12)), features: Some(lease(2)), logits: None, logprobs: None },
+                RowResult { selected: Some(selected(13)), features: None, logits: None, logprobs: None },
             ],
             guesses: Vec::new(),
         };

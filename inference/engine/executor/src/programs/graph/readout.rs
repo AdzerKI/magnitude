@@ -107,6 +107,10 @@ pub(crate) fn reads_logprobs(backend: BackendName) -> bool {
     selection_logprobs::Entry::contract_node_shape(backend).is_ok()
 }
 
+pub(crate) fn serves_logprobs(backend: BackendName, limits: ResourceLimits) -> bool {
+    reads_logprobs(backend) && !exports_logits(limits)
+}
+
 /// Whether `backend` declares every progressive head readout entry.
 pub(crate) fn reads_progressive_heads(backend: BackendName) -> Result<bool, String> {
     use seismic::EntryContract;
@@ -814,7 +818,7 @@ impl PreparedTargetReadoutGraphs {
                 .map(|rows| rows as u64)
                 .filter(|&rows| head.certifies(rows) && !exports_logits(limits))
                 .collect(),
-            reads_logprobs: reads_logprobs(device.backend()) && !exports_logits(limits),
+            reads_logprobs: serves_logprobs(device.backend(), limits),
         })
     }
 
@@ -2158,7 +2162,7 @@ pub(crate) fn checked_selection_graph_storage(
             selected,
             kind: ReadoutKind::Selection {
                 shaped,
-                certified: false,
+                form: SelectionForm::Exact,
             },
         },
         false,
@@ -3010,7 +3014,7 @@ mod resource_regime_tests {
             conversations: std::num::NonZeroUsize::MIN,
         };
         let norm = target_readout_norm(&load, &definition.decoder).unwrap();
-        let classes = qualified_readout_classes(limits, selecting).unwrap();
+        let classes = qualified_readout_classes(backend, limits, selecting).unwrap();
         let uncertified = classes
             .iter()
             .copied()
@@ -3019,7 +3023,7 @@ mod resource_regime_tests {
                     && matches!(
                         class.kind,
                         ReadoutKind::Selection {
-                            certified: false,
+                            form: SelectionForm::Exact,
                             ..
                         }
                     )
@@ -3029,7 +3033,7 @@ mod resource_regime_tests {
             && matches!(
                 class.kind,
                 ReadoutKind::Selection {
-                    certified: true,
+                    form: SelectionForm::Certified,
                     ..
                 }
             )));
@@ -3199,13 +3203,13 @@ mod resource_regime_tests {
             let norm = target_readout_norm(&load, &definition.decoder).unwrap();
             for limits in [served, diagnostic] {
                 let classes =
-                    readout_classes(limits, load_certified_rows(limits, head)).unwrap();
+                    readout_classes(limits, load_certified_rows(limits, head), reads_logprobs(backend)).unwrap();
                 // A diagnostic load's selections read the logits it exports.
                 assert_eq!(
                     classes.iter().any(|class| matches!(
                         class.kind,
                         ReadoutKind::Selection {
-                            certified: true,
+                            form: SelectionForm::Certified,
                             ..
                         }
                     )),
@@ -3319,7 +3323,7 @@ mod resource_regime_tests {
             )
             .unwrap();
             for class in
-                readout_classes(limits, load_certified_rows(limits, head)).unwrap()
+                readout_classes(limits, load_certified_rows(limits, head), reads_logprobs(backend)).unwrap()
             {
                 let layout = &regimes[&readout_regime(class)];
                 let bytes = checked_readout_class_draft(
@@ -3355,7 +3359,7 @@ mod resource_regime_tests {
             chain_capacity: std::num::NonZeroUsize::MIN,
             conversations: std::num::NonZeroUsize::MIN,
         };
-        let classes = readout_classes(limits, 4).unwrap();
+        let classes = readout_classes(limits, 4, true).unwrap();
         assert!(
             classes
                 .iter()
@@ -3377,17 +3381,22 @@ mod resource_regime_tests {
             !matches!(
                 class.kind,
                 ReadoutKind::Selection {
-                    certified: true,
+                    form: SelectionForm::Certified,
                     ..
                 }
             ) || class.selected <= 4
         }));
+        assert!(classes.iter().any(|class| matches!(
+            class.kind,
+            ReadoutKind::Selection { shaped: true, form: SelectionForm::Logprobs }
+        )));
         let diagnostic = readout_classes(
             ResourceLimits {
                 exported_logits_rows: 64,
                 ..limits
             },
             4,
+            true,
         )
         .unwrap();
         // A diagnostic load exports logits, so it neither shapes nor
@@ -3396,7 +3405,7 @@ mod resource_regime_tests {
             class.kind,
             ReadoutKind::Selection { shaped: true, .. }
                 | ReadoutKind::Selection {
-                    certified: true,
+                    form: SelectionForm::Certified | SelectionForm::Logprobs,
                     ..
                 }
         )));
@@ -3434,7 +3443,7 @@ mod resource_regime_tests {
                             kind,
                             ReadoutKind::Selection {
                                 shaped: false,
-                                certified: false
+                                form: SelectionForm::Exact
                             }
                         )
                 })

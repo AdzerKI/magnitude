@@ -845,12 +845,13 @@ impl StreamProjector {
                 OutputEvent::Started
                 | OutputEvent::ToolCallStarted { .. }
                 | OutputEvent::ToolInputDelta { .. }
-                | OutputEvent::ToolCallFinished { .. } => {}
+                | OutputEvent::ToolCallFinished { .. }
+                | OutputEvent::Logprobs(_) => {}
             }
             return Ok(());
         }
         match event {
-            OutputEvent::Started => {}
+            OutputEvent::Started | OutputEvent::Logprobs(_) => {}
             OutputEvent::ToolCallFinished { index } => {
                 self.tool_call_mut(index)?.status = ToolCallStatus::Completed;
             }
@@ -1481,6 +1482,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 reasoning_budget: None,
                 suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
+                logprobs: None,
             },
         },
         projection,
@@ -2800,6 +2802,7 @@ mod websocket_tests {
             reasoning: Some("think".into()),
             text: Some("answer".into()),
             tool_calls: Vec::new(),
+            logprobs: Vec::new(),
         };
         let completion = Completion {
             usage: TokenUsage::default(),
@@ -2868,6 +2871,7 @@ mod websocket_tests {
             reasoning: Some("thinking".into()),
             text: Some("Session summary: STAGE_NAME is ALPHA_42.".into()),
             tool_calls: Vec::new(),
+            logprobs: Vec::new(),
         };
         let completion = Completion {
             usage: TokenUsage::default(),

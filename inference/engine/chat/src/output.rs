@@ -6,11 +6,12 @@ use serde_json::{Map, Value};
 
 /// Semantic output in publication order. A stream starts once, then moves
 /// through reasoning, text and tool calls without returning to an earlier phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OutputEvent {
     Started,
     ReasoningDelta(String),
     TextDelta(String),
+    Logprobs(TokenLogprobs),
     ToolCallStarted {
         index: usize,
         /// Unique across responses: see [`tool_call_id`].
@@ -24,6 +25,18 @@ pub enum OutputEvent {
     ToolCallFinished {
         index: usize,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprobs {
+    pub selected: TokenLogprob,
+    pub top: Vec<TokenLogprob>,
 }
 
 /// A published tool call's identity. Clients key tool calls and results by
@@ -125,6 +138,7 @@ pub struct Output {
     pub reasoning: Option<String>,
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub logprobs: Vec<TokenLogprobs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +209,7 @@ enum JournalState {
         reasoning: String,
         text: String,
         calls: Vec<ToolCallSlot>,
+        logprobs: Vec<TokenLogprobs>,
     },
 }
 
@@ -214,9 +229,14 @@ impl OutputJournal {
                         reasoning: String::new(),
                         text: String::new(),
                         calls: Vec::new(),
+                        logprobs: Vec::new(),
                     };
                 }
                 JournalState::Active { .. } => return Err(JournalError::DuplicateStart),
+            },
+            OutputEvent::Logprobs(token) => match &mut self.state {
+                JournalState::Active { logprobs, .. } => logprobs.push(token.clone()),
+                JournalState::Unstarted => return Err(JournalError::NotStarted),
             },
             OutputEvent::ReasoningDelta(delta) => {
                 let (reasoning, _, _) = self.advance(Phase::Reasoning)?;
@@ -276,6 +296,7 @@ impl OutputJournal {
             reasoning,
             text,
             calls,
+            logprobs,
             ..
         } = self.state
         else {
@@ -297,6 +318,7 @@ impl OutputJournal {
             reasoning: (!reasoning.is_empty()).then_some(reasoning),
             text: (!text.is_empty()).then_some(text),
             tool_calls,
+            logprobs,
         })
     }
 
@@ -309,6 +331,7 @@ impl OutputJournal {
             reasoning,
             text,
             calls,
+            ..
         } = &mut self.state
         else {
             return Err(JournalError::NotStarted);

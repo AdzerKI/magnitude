@@ -464,8 +464,9 @@ impl Generation {
         // tokens. A drafter reading the target's history sees them through
         // the target; one embedding every prompt token cannot enter them, so
         // such a request generates without drafting.
-        let method_factory: Arc<dyn Method> = if method_factory.embeds_prompt_tokens()
-            && layout.spans().iter().any(|span| !span.language_history)
+        let method_factory: Arc<dyn Method> = if options.logprobs
+            || method_factory.embeds_prompt_tokens()
+                && layout.spans().iter().any(|span| !span.language_history)
         {
             options.method = MethodChoice::Plain;
             Arc::new(Plain)
@@ -558,8 +559,9 @@ impl Generation {
         }
     }
     /// The method this request generates under: the load's, or plain for a
-    /// request whose media rows its drafter cannot enter or whose optional
-    /// drafter could not be bound within available device memory.
+    /// request that reads log-probabilities, whose media rows its drafter
+    /// cannot enter or whose optional drafter could not be bound within
+    /// available device memory.
     pub fn method_choice(&self) -> MethodChoice {
         self.options.method
     }
@@ -3038,7 +3040,7 @@ mod seal_front_pass_real_pricing_tests {
             panic!("expected plain round");
         };
         let plain_transition = plain_round
-            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), None, &mut ZeroReader)
+            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), Vec::new(), None, &mut ZeroReader)
             .unwrap();
         let (trailing, _) = plain_round.commit(plain_transition);
         let Ok(RoundStart::Target(started)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
@@ -3046,7 +3048,7 @@ mod seal_front_pass_real_pricing_tests {
         };
         let features = FeatureRef::logical(magnitude_executor::ResourceDomainId::new("test").unwrap(), 1, 4).unwrap();
         let transition = started
-            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Some(features), &mut ZeroReader)
+            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Vec::new(), Some(features), &mut ZeroReader)
             .unwrap();
         let (trailing, _effects) = started.commit(transition);
         let Ok(RoundStart::Method(_, ops)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
@@ -3129,7 +3131,7 @@ mod seal_front_pass_real_pricing_tests {
         assert_eq!(started.round_forward().demand, Demand::NONE);
         assert!(started.round_forward().prime.is_none());
         let transition = started
-            .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut FailingReader)
+            .prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut FailingReader)
             .unwrap();
         let (transient_one, effects) = started.commit(transition);
         assert!(effects.operations.is_empty());
@@ -3145,6 +3147,7 @@ mod seal_front_pass_real_pricing_tests {
             .prepare_round_transition(
                 RequestId(1),
                 &[TokenId(9)],
+                Vec::new(),
                 Vec::new(),
                 None,
                 &mut FailingReader,
@@ -3275,7 +3278,7 @@ mod seal_front_pass_real_pricing_tests {
 
         // Step through all 5 chunks and verify exact `method_checkpoint().accounts_for(2500)`.
         let t0 = started0
-            .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut DummyReader)
+            .prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut DummyReader)
             .unwrap();
         generation = started0.commit(t0).0;
         for chunk_idx in 1..5 {
@@ -3301,7 +3304,7 @@ mod seal_front_pass_real_pricing_tests {
                 (Vec::new(), None)
             };
             let tr = started
-                .prepare_round_transition(RequestId(1), &selected, Vec::new(), features, &mut DummyReader)
+                .prepare_round_transition(RequestId(1), &selected, Vec::new(), Vec::new(), features, &mut DummyReader)
                 .unwrap();
             generation = started.commit(tr).0;
         }

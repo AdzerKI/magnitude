@@ -208,10 +208,6 @@ pub use planning::{
 };
 
 /// Whether this executor runs `definition` with its draft head selected.
-pub fn serves_logprobs(backend: seismic::BackendName) -> bool {
-    programs::graph::readout::reads_logprobs(backend)
-}
-
 pub fn head_admitted(definition: &magnitude_family_contracts::ModelDefinition) -> bool {
     definition.head.is_some() && operators::admit(definition, true).is_ok()
 }

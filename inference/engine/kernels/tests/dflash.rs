@@ -1,12 +1,14 @@
 //! The separate-draft entries (`tap_rows`, `feature_rows`,
-//! `draft_confidence`, `token_confidence`) against host models of their
-//! contracts. The CPU test
+//! `draft_confidence`, `token_confidence`) and `selection_logprobs` against
+//! host models of their contracts. The CPU test
 //! runs everywhere; the accelerator test covers every other device the host
 //! has.
 
 mod declared;
 
-use magnitude_kernels::{draft_confidence, feature_rows, tap_rows, token_confidence};
+use magnitude_kernels::{
+    draft_confidence, feature_rows, selection_logprobs, tap_rows, token_confidence,
+};
 use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
 
 fn bf16_round(value: f32) -> f32 {
@@ -395,6 +397,102 @@ fn token_confidence_is_the_selected_probability(device: &Device) {
     }
 }
 
+fn selection_logprobs_are_the_selection_and_top_tokens_under_the_row(device: &Device) {
+    let charges = seismic::Charges::tally(device);
+    let implementation = selection_logprobs::native_implementation(device)
+        .unwrap()
+        .expect("selection_logprobs has a native implementation on CPU");
+    let (rows, vocabulary, top) = (4usize, 3001usize, 5usize);
+    let kernel = declared::prepared(
+        device,
+        &selection_logprobs::native_entry(),
+        &specialization(
+            &implementation.statics,
+            |fixed| implementation.default_specialization(fixed).unwrap(),
+            &[("M", rows as u64), ("V", vocabulary as u64), ("K", top as u64)],
+        ),
+    )
+    .unwrap();
+    let logit_values = values(rows * vocabulary, 17)
+        .into_iter()
+        .map(|value| value / 64.0)
+        .collect::<Vec<_>>();
+    let selection_values = (0..rows)
+        .flat_map(|row| [89 * row as i32, i32::from(row == 2)])
+        .collect::<Vec<_>>();
+    let logits = Tensor::from_host(
+        &charges,
+        Element::f32(),
+        &[rows as u64, vocabulary as u64],
+        &f32_bytes(&logit_values),
+    )
+    .unwrap();
+    let selection = Tensor::from_host(
+        &charges,
+        Element::i32(),
+        &[rows as u64, 2],
+        &i32_bytes(&selection_values),
+    )
+    .unwrap();
+    let mut tokens = Tensor::from_host(
+        &charges,
+        Element::i32(),
+        &[rows as u64, top as u64],
+        &i32_bytes(&vec![-1; rows * top]),
+    )
+    .unwrap();
+    let mut logprobs = Tensor::from_host(
+        &charges,
+        Element::f32(),
+        &[rows as u64, top as u64 + 1],
+        &f32_bytes(&vec![f32::NAN; rows * (top + 1)]),
+    )
+    .unwrap();
+    kernel
+        .call(&charges, selection_logprobs::Args {
+            logits: &logits,
+            selection: &selection,
+            tokens: &mut tokens,
+            logprobs: &mut logprobs,
+        })
+        .unwrap();
+    let tokens = tokens
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|word| i32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let logprobs = logprobs
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    for row in 0..rows {
+        let line = &logit_values[row * vocabulary..][..vocabulary];
+        let maximum = line.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let normalizer = maximum + line.iter().map(|logit| (logit - maximum).exp()).sum::<f32>().ln();
+        let mut ranked = (0..vocabulary).collect::<Vec<_>>();
+        ranked.sort_by(|&a, &b| line[b].total_cmp(&line[a]).then(a.cmp(&b)));
+        let expected_tokens = ranked[..top].iter().map(|&token| token as i32).collect::<Vec<_>>();
+        assert_eq!(&tokens[row * top..][..top], expected_tokens, "selection_logprobs row {row} tokens");
+        let selected = if row == 2 {
+            f32::NEG_INFINITY
+        } else {
+            line[89 * row] - normalizer
+        };
+        let expected = std::iter::once(selected)
+            .chain(ranked[..top].iter().map(|&token| line[token] - normalizer))
+            .collect::<Vec<_>>();
+        for (rank, (actual, expected)) in logprobs[row * (top + 1)..][..top + 1].iter().zip(&expected).enumerate() {
+            assert!(
+                actual == expected || (actual - expected).abs() <= 1.0e-5,
+                "selection_logprobs row {row} rank {rank}: {actual} against {expected}"
+            );
+        }
+    }
+}
+
 fn entries_match_on(device: &Device) {
     taps_write_their_column_blocks(device);
     features_gather_the_published_rows(device);
@@ -406,6 +504,7 @@ fn entries_match_on(device: &Device) {
 fn dflash_entries_match_the_host_model_on_cpu() {
     for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
         entries_match_on(&device);
+        selection_logprobs_are_the_selection_and_top_tokens_under_the_row(&device);
     }
 }
 
