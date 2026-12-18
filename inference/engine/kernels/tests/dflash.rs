@@ -401,7 +401,7 @@ fn selection_logprobs_are_the_selection_and_top_under_the_row(device: &Device) {
     let charges = seismic::Charges::tally(device);
     let implementation = selection_logprobs::native_implementation(device)
         .unwrap()
-        .expect("selection_logprobs has a native implementation on CPU");
+        .expect("selection_logprobs has a native implementation on CPU and CUDA");
     let (rows, vocabulary, top) = (4usize, 3001usize, 5usize);
     let kernel = declared::prepared(
         device,
@@ -485,7 +485,8 @@ fn selection_logprobs_are_the_selection_and_top_under_the_row(device: &Device) {
         for (rank, (actual, expected)) in logprobs[row * (top + 1)..][..top + 1].iter().zip(&expected).enumerate() {
             assert!(
                 actual == expected || (actual - expected).abs() <= 1.0e-5,
-                "selection_logprobs row {row} rank {rank}: {actual} against {expected}"
+                "{:?} selection_logprobs row {row} rank {rank}: {actual} against {expected}",
+                device.backend()
             );
         }
     }
@@ -510,5 +511,8 @@ fn dflash_entries_match_the_host_model_on_cpu() {
 fn dflash_entries_match_the_host_model_on_accelerators() {
     for device in seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda, BackendName::Vulkan]) {
         entries_match_on(&device);
+        if device.backend() == BackendName::Cuda {
+            selection_logprobs_are_the_selection_and_top_under_the_row(&device);
+        }
     }
 }

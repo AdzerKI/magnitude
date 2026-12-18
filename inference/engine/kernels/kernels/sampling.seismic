@@ -293,6 +293,16 @@ fn selection_logprobs[M, V, K](logits: &tensor[M, V] f32, selection: &tensor[M, 
         for rank in 0..K:
             logprobs[row, rank + 1] = top[row, rank] - normalizer
 
+# Native CUDA: partition and merge as `token_confidence`.
+native selection_logprobs for cuda from "cuda/selection_logprobs.cu":
+    scratch partials bytes (M * 64 * 8)
+    launch selection_logprobs_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch selection_logprobs_merge:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
 # Native CPU: one work item per row.
 native selection_logprobs for cpu from "cpu/selection_logprobs.rs":
     launch selection_logprobs:

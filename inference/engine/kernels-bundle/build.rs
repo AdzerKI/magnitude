@@ -80,7 +80,7 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
     ),
     (
         "selection_logprobs",
-        &[BackendName::Cpu],
+        &[BackendName::Cpu, BackendName::Cuda],
         "the selections' log-probabilities a `logprobs` request reads; a load on the other backends serves no such request",
     ),
     (
