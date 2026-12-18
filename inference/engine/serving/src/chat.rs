@@ -837,25 +837,46 @@ pub(crate) fn chat_completion_response(
 }
 
 fn choice_logprobs(tokens: Vec<TokenLogprobs>) -> ChoiceLogprobs {
-    let text = |token: &TokenLogprob| String::from_utf8_lossy(&token.bytes).into_owned();
     ChoiceLogprobs {
-        content: tokens
-            .into_iter()
-            .map(|token| TokenLogprobResponse {
-                token: text(&token.selected),
-                logprob: token.selected.logprob,
-                top_logprobs: token
-                    .top
-                    .into_iter()
-                    .map(|top| TopLogprobResponse {
-                        token: text(&top),
-                        logprob: top.logprob,
-                        bytes: top.bytes,
-                    })
-                    .collect(),
-                bytes: token.selected.bytes,
-            })
-            .collect(),
+        content: logprob_entries(tokens),
+    }
+}
+
+pub(crate) fn logprob_entries(tokens: Vec<TokenLogprobs>) -> Vec<TokenLogprobResponse> {
+    let text = |token: &TokenLogprob| String::from_utf8_lossy(&token.bytes).into_owned();
+    tokens
+        .into_iter()
+        .map(|token| TokenLogprobResponse {
+            token: text(&token.selected),
+            logprob: token.selected.logprob,
+            top_logprobs: token
+                .top
+                .into_iter()
+                .map(|top| TopLogprobResponse {
+                    token: text(&top),
+                    logprob: top.logprob,
+                    bytes: top.bytes,
+                })
+                .collect(),
+            bytes: token.selected.bytes,
+        })
+        .collect()
+}
+
+pub(crate) fn requested_logprobs(
+    requested: bool,
+    top: Option<u8>,
+    switch: &str,
+) -> Result<Option<usize>, ApiError> {
+    match (requested, top) {
+        (false, Some(_)) => Err(ApiError::invalid(format!("top_logprobs requires {switch}"))),
+        (false, None) => Ok(None),
+        (true, top) => match usize::from(top.unwrap_or(0)) {
+            top if top > TOP_LOGPROBS => Err(ApiError::invalid(format!(
+                "top_logprobs must be at most {TOP_LOGPROBS}"
+            ))),
+            top => Ok(Some(top)),
+        },
     }
 }
 
@@ -1163,18 +1184,7 @@ pub(crate) fn validate_request(
     }
     let response_format = response_format(request.response_format)?;
     let stop = stops(request.stop)?;
-    let logprobs = match (request.logprobs, request.top_logprobs) {
-        (false, Some(_)) => return Err(ApiError::invalid("top_logprobs requires logprobs")),
-        (false, None) => None,
-        (true, top) => match usize::from(top.unwrap_or(0)) {
-            top if top > TOP_LOGPROBS => {
-                return Err(ApiError::invalid(format!(
-                    "top_logprobs must be at most {TOP_LOGPROBS}"
-                )));
-            }
-            top => Some(top),
-        },
-    };
+    let logprobs = requested_logprobs(request.logprobs, request.top_logprobs, "logprobs")?;
     let delivery = if request.stream {
         ChatDelivery::Stream(StreamPlan {
             include_progress: false,

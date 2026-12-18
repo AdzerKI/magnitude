@@ -935,6 +935,7 @@ fn full_output() -> (magnitude_chat::output::Output, Completion) {
                 arguments: serde_json::Map::new(),
             }],
             logprobs: Vec::new(),
+            text_logprobs: Vec::new(),
         },
         Completion {
             usage: TokenUsage::default(),

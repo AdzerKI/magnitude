@@ -133,6 +133,15 @@ fn resolve(
     samples: &[u32],
     features: Option<FeatureRef>,
 ) -> (Generation, Vec<Operation>) {
+    resolve_reading(round, samples, Vec::new(), features)
+}
+
+fn resolve_reading(
+    round: StartedRound,
+    samples: &[u32],
+    logprobs: Vec<SelectionLogprobs>,
+    features: Option<FeatureRef>,
+) -> (Generation, Vec<Operation>) {
     let features = features.map(|features| {
         if round.round_forward().prime.as_ref().is_some_and(|prime| prime.boundary) {
             let boundary = FeatureRef::logical(features.domain().clone(), 1, 4).unwrap();
@@ -142,7 +151,7 @@ fn resolve(
     });
     let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
     let transition = round
-        .prepare_round_transition(RequestId(1), &samples, Vec::new(), Vec::new(), features, &mut Rows)
+        .prepare_round_transition(RequestId(1), &samples, logprobs, Vec::new(), features, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(transition);
     (generation, effects.operations)
@@ -557,7 +566,10 @@ fn eviction_mid_replay_preserves_reconciliation_target_and_clamps_cached_tokens(
 
 /// An admitted MTP generation that is not yet resident.
 fn mtp_fresh(prompt: &[u32], proposals: u8) -> Generation {
-    let mut configured = options();
+    mtp_configured(prompt, proposals, options())
+}
+
+fn mtp_configured(prompt: &[u32], proposals: u8, mut configured: Options) -> Generation {
     configured.method = MethodChoice::Mtp { proposals };
     Generation::new_with_method(
         prompt.iter().copied().map(TokenId).collect(),
@@ -793,6 +805,35 @@ fn verification_accepts_the_matching_prefix_and_re_enters_accepted_rows() {
     assert_eq!(
         (position, tokens.len()),
         (successor.position(), successor.pending_rows())
+    );
+}
+
+#[test]
+fn a_verification_reading_log_probabilities_publishes_each_accepted_row_with_its_own() {
+    let read = |selected| SelectionLogprobs { selected, top: vec![(TokenId(10), -0.5)] };
+    let generation = resident(mtp_configured(&[1, 2], 3, Options { logprobs: true, ..options() }));
+    let prefill = start(generation, 2);
+    assert!(prefill.round_forward().demand.contains(Demand::LOGPROBS));
+    let (mut generation, _) = resolve_reading(prefill, &[10], vec![read(-0.1)], Some(feature(1)));
+    generation.take(4).unwrap();
+    let (mut generation, first) = draft(generation, 4);
+    reconcile_head(&mut generation, &first[0], &[(11, 0), (12, 0), (13, 0)]);
+    let verify = start(generation, 4);
+    assert_eq!(verify.round_forward().kind, WorkKind::Verify);
+    assert!(verify.round_forward().demand.contains(Demand::LOGPROBS));
+    let (mut generation, _) = resolve_reading(
+        verify,
+        &[11, 12, 20, 30],
+        vec![read(-1.0), read(-2.0), read(-3.0), read(-4.0)],
+        Some(feature(2)),
+    );
+    assert_eq!(
+        generation.take(4).unwrap(),
+        [
+            OutputToken { index: 1, token: TokenId(11), logprobs: Some(read(-1.0)) },
+            OutputToken { index: 2, token: TokenId(12), logprobs: Some(read(-2.0)) },
+            OutputToken { index: 3, token: TokenId(20), logprobs: Some(read(-3.0)) },
+        ]
     );
 }
 

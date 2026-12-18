@@ -464,9 +464,8 @@ impl Generation {
         // tokens. A drafter reading the target's history sees them through
         // the target; one embedding every prompt token cannot enter them, so
         // such a request generates without drafting.
-        let method_factory: Arc<dyn Method> = if options.logprobs
-            || method_factory.embeds_prompt_tokens()
-                && layout.spans().iter().any(|span| !span.language_history)
+        let method_factory: Arc<dyn Method> = if method_factory.embeds_prompt_tokens()
+            && layout.spans().iter().any(|span| !span.language_history)
         {
             options.method = MethodChoice::Plain;
             Arc::new(Plain)

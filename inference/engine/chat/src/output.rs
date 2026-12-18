@@ -39,6 +39,31 @@ pub struct TokenLogprobs {
     pub top: Vec<TokenLogprob>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextLogprobs {
+    pending: Vec<TokenLogprobs>,
+}
+
+impl TextLogprobs {
+    pub fn observe(&mut self, event: &OutputEvent) -> Vec<TokenLogprobs> {
+        match event {
+            OutputEvent::Started => Vec::new(),
+            OutputEvent::Logprobs(token) => {
+                self.pending.push(token.clone());
+                Vec::new()
+            }
+            OutputEvent::TextDelta(_) => std::mem::take(&mut self.pending),
+            OutputEvent::ReasoningDelta(_)
+            | OutputEvent::ToolCallStarted { .. }
+            | OutputEvent::ToolInputDelta { .. }
+            | OutputEvent::ToolCallFinished { .. } => {
+                self.pending.clear();
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// A published tool call's identity. Clients key tool calls and results by
 /// ID across a whole conversation, so an ID repeated in a later response names
 /// the earlier call. The ID the model wrote is kept verbatim, since its
@@ -139,6 +164,7 @@ pub struct Output {
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub logprobs: Vec<TokenLogprobs>,
+    pub text_logprobs: Vec<TokenLogprobs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +236,8 @@ enum JournalState {
         text: String,
         calls: Vec<ToolCallSlot>,
         logprobs: Vec<TokenLogprobs>,
+        text_logprobs: Vec<TokenLogprobs>,
+        attribution: TextLogprobs,
     },
 }
 
@@ -230,6 +258,8 @@ impl OutputJournal {
                         text: String::new(),
                         calls: Vec::new(),
                         logprobs: Vec::new(),
+                        text_logprobs: Vec::new(),
+                        attribution: TextLogprobs::default(),
                     };
                 }
                 JournalState::Active { .. } => return Err(JournalError::DuplicateStart),
@@ -284,6 +314,14 @@ impl OutputJournal {
                 });
             }
         }
+        if let JournalState::Active {
+            text_logprobs,
+            attribution,
+            ..
+        } = &mut self.state
+        {
+            text_logprobs.extend(attribution.observe(event));
+        }
         Ok(())
     }
 
@@ -297,6 +335,7 @@ impl OutputJournal {
             text,
             calls,
             logprobs,
+            text_logprobs,
             ..
         } = self.state
         else {
@@ -319,6 +358,7 @@ impl OutputJournal {
             text: (!text.is_empty()).then_some(text),
             tool_calls,
             logprobs,
+            text_logprobs,
         })
     }
 
