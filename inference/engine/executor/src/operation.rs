@@ -1219,11 +1219,27 @@ pub enum Selected {
     Declined,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// The most likely tokens a selection's log-probabilities hold
+/// ([`SelectionLogprobs::top`]).
+pub const TOP_LOGPROBS: usize = 20;
+
+/// A selection's log-probabilities under the logits it was selected from as
+/// projected, before any shaping (`Demand::LOGPROBS`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectionLogprobs {
+    /// The selected token's.
+    pub selected: f32,
+    /// The [`TOP_LOGPROBS`] most likely tokens', most likely first (a tie
+    /// keeps the lower token first).
+    pub top: Vec<(TokenId, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct RowResult {
     pub selected: Option<Selected>,
     pub features: Option<FeatureRef>,
     pub logits: Option<LogitsRef>,
+    pub logprobs: Option<SelectionLogprobs>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

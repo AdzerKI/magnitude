@@ -277,6 +277,41 @@ native shape_rows for cpu from "cpu/shape_rows.rs":
         threadgroups (Sx, 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
+# Each row's selection and its K most likely tokens as log-probabilities under
+# the logits the row was selected from as projected, before any shaping:
+# logprobs[m, 0] is the selected token's, then tokens[m, k] and
+# logprobs[m, k + 1] the K highest logits in descending order (a tie keeps the
+# lower token first), each less the row's log-sum-exp. A failed selection
+# (nonzero status) has log-probability -inf.
+fn selection_logprobs[M, V, K](logits: &tensor[M, V] f32, selection: &tensor[M, 2] i32,
+    tokens: &mut tensor[M, K] i32, logprobs: &mut tensor[M, K + 1] f32):
+    for row in 0..M:
+        let maximum = reduce(logits[row], 0, max)
+        let normalizer = maximum + log(reduce(exp(logits[row] - maximum), 0, sum))
+        logprobs[row, 0] = -inf
+        if selection[row, 1] == 0:
+            logprobs[row, 0] = logits[row, selection[row, 0]] - normalizer
+        let mut remaining = tensor[V] f32
+        for token in 0..V:
+            remaining[token] = logits[row, token]
+        for rank in 0..K:
+            let best = reduce(remaining, 0, max)
+            let mut chosen = i32(0)
+            let mut found = i32(0)
+            for token in 0..V:
+                if found == 0 and remaining[token] == best:
+                    chosen = i32(token)
+                    found = 1
+            tokens[row, rank] = chosen
+            logprobs[row, rank + 1] = best - normalizer
+            remaining[chosen] = -inf
+
+# Native CPU: one work item per row (`lib/core/top_k`).
+native selection_logprobs for cpu from "cpu/selection_logprobs.rs":
+    launch selection_logprobs:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
 # `sample_rows` (portable body in seismic-std).
 # Native Metal: L1 scans PARTS contiguous vocabulary slices per row and keeps
 # (score bits, token, invalid); L2 merges them per row. The maximum score

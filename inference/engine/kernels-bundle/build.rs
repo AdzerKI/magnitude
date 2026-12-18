@@ -79,6 +79,11 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "unified device-classified 3-tier decode staging and host/device gate publication",
     ),
     (
+        "selection_logprobs",
+        &[BackendName::Cpu],
+        "the selections' log-probabilities a `logprobs` request reads; a load on the other backends serves no such request",
+    ),
+    (
         "select_unit_segments",
         &[BackendName::Cuda],
         "single-launch fused decode unit top-k, tail append, and visible-span segment emission for pooled-key attention",
@@ -253,6 +258,11 @@ const TREE_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "lib/core/spans",
         &[BackendName::Cpu],
         "the list spans' one predicate and row walk, shared by the CPU's attention, pooled-row, indexer and candidate entries; the GPU bodies keep theirs in `lib/indexer/indexer`, beside the lane helpers that walk them",
+    ),
+    (
+        "lib/core/top_k",
+        &[BackendName::Cpu],
+        "a row's K highest entries in one pass, shared by the CPU's `draft_top_k` and `selection_logprobs`; the GPU bodies select by partition and merge in their entries",
     ),
     (
         "lib/core/flat",

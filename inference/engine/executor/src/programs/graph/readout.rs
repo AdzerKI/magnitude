@@ -83,16 +83,35 @@ pub(crate) enum ReadoutKind {
     Logits,
     /// Sampling of the leading selected logits rows; `shaped` graphs run
     /// `shape_rows` first, the others sample the logits as projected.
-    /// `certified` graphs project a progressive head through its certified
-    /// levels (`readout_top_rows`, `readout_refine_rows`,
-    /// `readout_exact_rows`): every row that can be selected keeps its exact
-    /// logit and the others -inf, so the selection is the full readout's.
-    /// Their rows are unpenalized and uncut (shaping is a temperature at
-    /// most), and no row reads its logits on the host.
     Selection {
         shaped: bool,
-        certified: bool,
+        form: SelectionForm,
     },
+}
+
+/// What a selecting graph projects, and reads out beside its selections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SelectionForm {
+    /// The full projection's logits.
+    Exact,
+    /// A progressive head through its certified levels
+    /// (`readout_top_rows`, `readout_refine_rows`, `readout_exact_rows`):
+    /// every row that can be selected keeps its exact logit and the others
+    /// -inf, so the selection is the full readout's. Their rows are
+    /// unpenalized and uncut (shaping is a temperature at most), and no row
+    /// reads its logits on the host.
+    Certified,
+    /// The full projection's logits, and each selection's log-probabilities
+    /// under them as projected (`selection_logprobs`): a shaped graph shapes
+    /// and samples a copy of the logits.
+    Logprobs,
+}
+
+/// Whether `backend` declares the selections' log-probabilities
+/// (`selection_logprobs`), which `Logprobs` selections read out.
+pub(crate) fn reads_logprobs(backend: BackendName) -> bool {
+    use seismic::EntryContract;
+    selection_logprobs::Entry::contract_node_shape(backend).is_ok()
 }
 
 /// Whether `backend` declares every progressive head readout entry.
