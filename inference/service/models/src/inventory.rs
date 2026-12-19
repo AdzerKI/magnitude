@@ -3318,6 +3318,7 @@ mod tests {
                 profile: ServingProfile {
                     context_length: 4_096,
                 },
+                image_tokens: None,
             },
             display_name: "Catalog model".to_owned(),
             variant_label: "Q4".to_owned(),
