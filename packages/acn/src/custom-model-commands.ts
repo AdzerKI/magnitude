@@ -78,6 +78,7 @@ import {
   withCanonicalReferences,
   withContextChoice,
   withDrafterChoice,
+  withImageTokens,
   withLocationEnabled,
   withSamplingDefaults,
 } from "./custom-models"
@@ -170,6 +171,10 @@ export interface CustomModelCommandsApi {
     modelId: ModelId,
     sampling: SamplingDefaults,
   ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
+  readonly setModelImageTokens: (
+    modelId: ModelId,
+    tokens: Option.Option<number>,
+  ) => Effect.Effect<{ readonly imageTokens: Option.Option<number> }, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly unhide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly addFolder: (path: string) => Effect.Effect<void, ModelLocationError>
@@ -1137,6 +1142,16 @@ export const makeCustomModelCommandsLive = (
         withSamplingDefaults(config, modelId, sampling)] as const))
       yield* reconciler.push
       return { sampling }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    setModelImageTokens: (requested, tokens) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
+      yield* customModels.modify((config) => Effect.succeed([undefined,
+        withImageTokens(config, modelId, tokens)] as const))
+      yield* settle
+      return { imageTokens: tokens }
     }).pipe(Effect.catchAll(toMutation)),
 
     hide: (requested) => Effect.gen(function* () {
