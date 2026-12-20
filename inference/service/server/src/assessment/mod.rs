@@ -2176,6 +2176,7 @@ mod tests {
                 method: SpeculativeMethod::DFlash2,
             },
             profile: standalone.profile.clone(),
+            image_tokens: None,
         };
         let first_drafter = drafted("draft-a");
         let second_drafter = drafted("draft-b");

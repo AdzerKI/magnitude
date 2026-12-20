@@ -205,7 +205,7 @@ describe("inference command surface", () => {
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(26)
+    expect(leaves.length).toBe(27)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
