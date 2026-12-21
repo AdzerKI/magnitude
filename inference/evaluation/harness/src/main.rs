@@ -40,6 +40,7 @@ mod engine;
 mod logits;
 mod machine;
 mod memory;
+mod replay;
 mod rest;
 mod routes;
 mod selection;
@@ -86,6 +87,8 @@ enum Command {
         #[command(flatten)]
         run: RunArgs,
     },
+    #[command(about = "A streamed time record's expert misses under other bank sizes and promotion rules")]
+    Replay(replay::ReplayArgs),
     /// Prefill and decode throughput.
     Time {
         #[command(flatten)]
@@ -465,6 +468,7 @@ fn run(command: Command) -> Result<(), String> {
             served.end_process(code)
         }
         Command::Render { run } => run_render(&run),
+        Command::Replay(args) => replay::run(&args),
         Command::Time {
             run,
             engine,

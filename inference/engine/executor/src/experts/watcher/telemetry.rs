@@ -127,6 +127,8 @@ impl StepCost {
     }
 }
 
+pub const PROMOTION_GATES: [&str; 9] = ["turns", "held", "unpriced", "prompt", "deferred", "full", "unchanged", "wanted", "earning"];
+
 /// What steps have cost the load: each streamed layer's sums, in decoder
 /// order, its decode requests' demand reads and what its volume delivered
 /// (the served file's read line), and the last step completed (its sequence and
@@ -152,6 +154,7 @@ pub struct ExpertCosts {
     pub group: Option<GroupCost>,
     /// The promotions asked since the load.
     pub promoted: u64,
+    pub gates: [u64; PROMOTION_GATES.len()],
     /// The bank's shape: the slots each layer commits, each group's decode
     /// capacity (`Directory::capacities`), each streamed
     /// layer's group, and a layer's experts.
@@ -3152,7 +3155,7 @@ impl Telemetry {
     }
 
     /// The costs so far, beside what the CPU site's requests took, `site`.
-    pub(super) fn costs(&self, site: crate::experts::site::SiteServed, promoted: u64) -> ExpertCosts {
+    pub(super) fn costs(&self, site: crate::experts::site::SiteServed, promoted: u64, gates: [u64; PROMOTION_GATES.len()]) -> ExpertCosts {
         let recorded = self.lock();
         let costs = &recorded.costs;
         ExpertCosts {
@@ -3165,6 +3168,7 @@ impl Telemetry {
             completed: costs.completed.clone(),
             group: costs.group.as_ref().map(|counted| counted.cost.clone()),
             promoted,
+            gates,
             slots: self.slots(),
             records: recorded.records.clone(),
             layer_groups: self.routing.maps.iter().map(|(group, _)| *group).collect(),
