@@ -3926,13 +3926,13 @@ fn dense_model_trigger_a_yields_drafter_and_reprobes_at_idle() {
     assert_eq!(domain.head_component.parked_bytes(), 0);
 
     // Before the re-probe interval elapses, idle check keeps the drafter yielded.
-    domain.maybe_open_drafter_reprobe_at_idle();
+    domain.maybe_open_drafter_reprobe_at_idle().unwrap();
     assert!(domain.drafter_is_runtime_yielded());
 
     // Once `decode_steps` reaches the backed-off re-probe window at idle, the
     // yield clears so the next request can re-probe drafting.
     domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
-    domain.maybe_open_drafter_reprobe_at_idle();
+    domain.maybe_open_drafter_reprobe_at_idle().unwrap();
     assert!(
         !domain.drafter_is_runtime_yielded(),
         "idle re-probe window must clear runtime yield once decode_steps elapses"
@@ -5020,7 +5020,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
             "partial -> whole structural_regime_epoch bump must NOT force-restore yielded drafter"
         );
-        domain.maybe_open_drafter_reprobe_at_idle();
+        domain.maybe_open_drafter_reprobe_at_idle().unwrap();
         assert!(
             domain.drafter_is_runtime_yielded(),
             "idle boundary right after rehome to all_whole must keep drafter yielded"
@@ -5037,7 +5037,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                 Reading::device(held, 0, NO_LAG),
             );
             domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
-            domain.maybe_open_drafter_reprobe_at_idle();
+            domain.maybe_open_drafter_reprobe_at_idle().unwrap();
             assert!(
                 domain.drafter_is_runtime_yielded(),
                 "speculative re-probe must stay closed when restoring drafter would shrink a Whole bank"
@@ -5046,7 +5046,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             // Once headroom opens up so the drafter fits alongside the Whole bank,
             // speculative idle re-probe opens cleanly.
             read(&ledger, start + Duration::from_millis(400));
-            domain.maybe_open_drafter_reprobe_at_idle();
+            domain.maybe_open_drafter_reprobe_at_idle().unwrap();
             assert!(
                 !domain.drafter_is_runtime_yielded(),
                 "speculative re-probe must open once drafter fits beside Whole bank"
@@ -5061,7 +5061,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert!(domain.evaluate_drafter_yield(&mut bindings, Some(sustained), None).unwrap());
         assert!(domain.drafter_is_runtime_yielded());
         fake_bank(&domain).set_host_tier_regime_epoch(1);
-        domain.maybe_open_drafter_reprobe_at_idle();
+        domain.maybe_open_drafter_reprobe_at_idle().unwrap();
         assert!(
             !domain.drafter_is_runtime_yielded(),
             "external tiered host-tier warmup must immediately open idle re-probe on partial bank"
@@ -5576,7 +5576,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             Reading::device(held_after, 0, NO_LAG),
         );
         domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
-        domain.maybe_open_drafter_reprobe_at_idle();
+        domain.maybe_open_drafter_reprobe_at_idle().unwrap();
         assert!(
             domain.drafter_is_runtime_yielded(),
             "pressure-yielded drafter must NOT oscillate back while VRAM remains tight"
@@ -5585,7 +5585,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         // 4. Once headroom opens up, idle re-probe opens cleanly and re-binding
         //    succeeds with clean VRAM accounting.
         read(&ledger, start + Duration::from_millis(400));
-        domain.maybe_open_drafter_reprobe_at_idle();
+        domain.maybe_open_drafter_reprobe_at_idle().unwrap();
         assert!(
             !domain.drafter_is_runtime_yielded(),
             "idle re-probe must open once device headroom fits drafter without pressure"
@@ -5601,6 +5601,123 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(domain);
         drop(head_fixture);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn pressure_takes_the_bank_or_the_drafter_by_measured_pace() {
+        use super::DrafterYieldSignal;
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{banked_routed_drafted, loaded, misses_uniform_layers, price_growth};
+        use crate::memory::ledger::CacheKind;
+
+        for (draft_tps, drafter_stays) in [(1e6, true), (1e-6, false)] {
+            let (directory, _, mut head_fixture, _) =
+                loaded::drafted(&format!("pressure-by-pace-{drafter_stays}"));
+            let (mut domain, mut bindings) = banked_routed_drafted(4, 16, 4);
+            let ledger = domain.resources.ledgers().device().clone();
+            let start = Instant::now();
+            read(&ledger, start + Duration::from_millis(100));
+            read(&ledger, start + Duration::from_millis(200));
+            price_growth(&mut domain, &mut bindings, misses_uniform_layers(4, 16, 10));
+
+            domain.detach_reclaimers();
+            head_fixture.detach_reclaimers();
+            std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+            domain.family.head_bound.set(false);
+            domain.attach_reclaimers();
+            domain.bind_component(ReservationLane::Head).unwrap();
+            domain
+                .evaluate_drafter_yield(
+                    &mut bindings,
+                    Some(DrafterYieldSignal {
+                        plain_streak: 0,
+                        draft_streak: 1,
+                        draft_tps: Some(draft_tps),
+                        plain_seconds: Some(0.015),
+                    }),
+                    None,
+                )
+                .unwrap();
+            assert!(!domain.drafter_is_runtime_yielded());
+
+            let bank_before = ledger.estimate().cache_of(CacheKind::Bank);
+            let drafter_bytes = domain
+                .head_component
+                .resident_device_bytes(&ledger.store());
+            assert!(bank_before >= drafter_bytes, "the bank can cover the drafter: {bank_before} of {drafter_bytes}");
+            let freed = domain
+                .yield_drafter_under_pressure(&mut bindings, "test pressure")
+                .unwrap();
+            assert!(freed >= drafter_bytes);
+            assert_eq!(!domain.drafter_is_runtime_yielded(), drafter_stays);
+            assert_eq!(domain.head_component.is_bound_or_idle(), drafter_stays);
+            assert_eq!(ledger.estimate().cache_of(CacheKind::Bank) < bank_before, drafter_stays);
+
+            drop(domain);
+            drop(head_fixture);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn idle_takes_the_bank_back_for_a_faster_drafter() {
+        use super::{MeasuredDrafting, RUNTIME_YIELD_REPROBE_BASE_STEPS};
+        use crate::domain::{ProgramFamily, ReservationLane};
+        use crate::domain::fixtures::{banked_routed_drafted, loaded, misses_uniform_layers, price_growth};
+        use crate::memory::ledger::CacheKind;
+
+        for (token_seconds, returns) in [(1e-6, true), (1e6, false)] {
+            let (directory, _, mut head_fixture, _) =
+                loaded::drafted(&format!("idle-restore-by-pace-{returns}"));
+            let (mut domain, mut bindings) = banked_routed_drafted(4, 16, 4);
+            let ledger = domain.resources.ledgers().device().clone();
+            let start = Instant::now();
+            read(&ledger, start + Duration::from_millis(100));
+            read(&ledger, start + Duration::from_millis(200));
+            price_growth(&mut domain, &mut bindings, misses_uniform_layers(4, 16, 10));
+
+            domain.detach_reclaimers();
+            head_fixture.detach_reclaimers();
+            std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+            domain.family.head_bound.set(false);
+            domain.attach_reclaimers();
+            domain.bind_component(ReservationLane::Head).unwrap();
+            domain
+                .yield_drafter_under_pressure(&mut bindings, "test pressure")
+                .unwrap();
+            assert!(domain.drafter_is_runtime_yielded());
+
+            let reserve = domain
+                .expert_bank_plan()
+                .unwrap()
+                .prefill_idle_class_bytes
+                .saturating_sub(domain.idle_class.bytes());
+            let free = reserve + domain.drafter_yield.yielded_bytes / 2;
+            ledger.read(
+                ledger.sampled(start + Duration::from_millis(300)),
+                Reading::device(ledger.estimate().held_now() + free, free, NO_LAG),
+            );
+            assert!(domain.drafter_restore_deficit().is_some_and(|bytes| bytes > 0));
+            let slots = domain.family.expert_bank().unwrap().slots();
+            domain.drafter_yield.drafting = Some(MeasuredDrafting {
+                slots,
+                token_seconds,
+                plain_seconds: Some(0.015),
+            });
+            domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+            let bank_before = ledger.estimate().cache_of(CacheKind::Bank);
+            domain.maybe_open_drafter_reprobe_at_idle().unwrap();
+            assert_eq!(!domain.drafter_is_runtime_yielded(), returns);
+            assert_eq!(ledger.estimate().cache_of(CacheKind::Bank) < bank_before, returns);
+            if returns {
+                domain.bind_component(ReservationLane::Head).unwrap();
+                assert!(domain.head_component.is_bound_or_idle());
+            }
+
+            drop(domain);
+            drop(head_fixture);
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     /// Explicitly user-pinned `DraftWidths::Fixed(_)` drafters (non-fronting)

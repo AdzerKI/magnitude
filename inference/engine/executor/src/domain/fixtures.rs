@@ -688,7 +688,24 @@ pub fn banked_routed_fixture(
     experts_per_layer: u64,
     slots_above_floor: u64,
 ) -> Fixture {
-    use crate::planning::fixtures::{RoutedShape, routed_fixture_definition, streamed_experts_manifest};
+    banked_routed_by(PlannedMethod::Plain, context_limit, layers, experts_per_layer, slots_above_floor)
+}
+
+#[cfg(test)]
+pub fn banked_routed_drafted(layers: u64, experts_per_layer: u64, slots_above_floor: u64) -> Fixture {
+    let method = PlannedMethod::Mtp { greedy_proposals: 1, sampled_proposals: 1, widths: crate::DraftWidths::Adaptive };
+    banked_routed_by(method, 4096, layers, experts_per_layer, slots_above_floor)
+}
+
+#[cfg(test)]
+fn banked_routed_by(
+    method: PlannedMethod,
+    context_limit: u64,
+    layers: u64,
+    experts_per_layer: u64,
+    slots_above_floor: u64,
+) -> Fixture {
+    use crate::planning::fixtures::{RoutedShape, routed_fixture_definition, streamed_experts_manifest, with_mtp_head};
     let mut definition = routed_fixture_definition(RoutedShape {
         layers,
         experts: experts_per_layer,
@@ -697,13 +714,16 @@ pub fn banked_routed_fixture(
         intermediate: 512,
     });
     definition.decoder.context_limit = context_limit;
+    if !matches!(method, PlannedMethod::Plain) {
+        definition = with_mtp_head(definition);
+    }
     definition.validate().unwrap();
     let manifest = streamed_experts_manifest(&definition);
     let base = plan_only_fixture_with_bank(
         definition,
         manifest,
         self::limits(512, 1, false),
-        PlannedMethod::Plain,
+        method,
         Some((slots_above_floor, 0, 0, true)),
     );
     let (slots, max_slots, host_slots) = {

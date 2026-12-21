@@ -412,7 +412,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 "invariant violated: queued steps outlived all requests"
             );
             let _ = self.close_group();
-            self.maybe_open_drafter_reprobe_at_idle();
+            self.maybe_open_drafter_reprobe_at_idle()
+                .map_err(|error| error.to_string())?;
         }
         if let Some(bank) = self.family.expert_bank() {
             bank.closed(request);

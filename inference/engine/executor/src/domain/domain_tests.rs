@@ -5138,7 +5138,7 @@ fn parked_drafter_restore_and_reclaim_never_charge_into_launch_duration() {
     for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
         domain.served_round(true);
     }
-    domain.maybe_open_drafter_reprobe_at_idle();
+    domain.maybe_open_drafter_reprobe_at_idle().unwrap();
     assert!(!domain.drafter_is_runtime_yielded());
     assert!(domain.head_is_parked(), "head stays parked until reprobe head op provisions");
 
@@ -6608,7 +6608,7 @@ fn runtime_drafter_yield_reprobe_multi_chunk_prompt_seeding_rebinds_head() {
         for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
             domain.served_round(true);
         }
-        domain.maybe_open_drafter_reprobe_at_idle();
+        domain.maybe_open_drafter_reprobe_at_idle().unwrap();
         assert!(!domain.drafter_is_runtime_yielded());
         assert!(!domain.head_is_bound());
 

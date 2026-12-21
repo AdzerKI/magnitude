@@ -495,11 +495,11 @@ pub(super) struct RuntimeDrafterYield {
     yielded: bool,
     /// True when the active yield was triggered by device memory pressure
     /// (protecting `IdleClass` / `Prefix`), gating idle re-probe on headroom
-    /// (`drafter_fits_without_pressure`) so tight caps never oscillate.
+    /// (`drafter_restore_deficit`) so tight caps never oscillate.
     pressure_yielded: bool,
     /// Device VRAM bytes freed when the drafter was yielded, preserved across
     /// full unloads (where `loader.own_bytes()` drops to `0` on UMA/CPU) so
-    /// `drafter_fits_without_pressure` still knows the restore footprint.
+    /// `drafter_restore_deficit` still knows the restore footprint.
     yielded_bytes: u64,
     yielded_at_steps: u64,
     yielded_host_tier_epoch: u64,
@@ -510,6 +510,35 @@ pub(super) struct RuntimeDrafterYield {
     pending_restore_at_idle: bool,
     counterfactual: Option<CounterfactualTrial>,
     counterfactual_rejected: Option<CounterfactualRejection>,
+    drafting: Option<MeasuredDrafting>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeasuredDrafting {
+    slots: u64,
+    token_seconds: f64,
+    plain_seconds: Option<f64>,
+}
+
+impl MeasuredDrafting {
+    fn of(signal: &DrafterYieldSignal, slots: u64) -> Option<Self> {
+        let measured = |seconds: &f64| seconds.is_finite() && *seconds > 0.0;
+        signal
+            .draft_tps
+            .map(f64::recip)
+            .filter(measured)
+            .map(|token_seconds| Self {
+                slots,
+                token_seconds,
+                plain_seconds: signal.plain_seconds.filter(measured),
+            })
+    }
+
+    fn outpaces(&self, at_slots: f64, smaller: f64, larger: f64) -> bool {
+        let drafting = self.token_seconds * smaller / at_slots;
+        let plain = self.plain_seconds.unwrap_or(at_slots) * larger / at_slots;
+        drafting < plain * COUNTERFACTUAL_MARGIN
+    }
 }
 
 impl RuntimeDrafterYield {
@@ -1155,6 +1184,12 @@ impl<T: Clone> OptionalSlot<T> {
             "invariant violated: returning parked weights to a slot that is not unloaded"
         );
         inner.state = OptionalSlotState::Parked { parked, reason };
+    }
+
+    pub(super) fn reserve_parked(&mut self) {
+        if let OptionalSlotState::Parked { reason, .. } = &mut self.inner.borrow_mut().state {
+            *reason = ParkReason::Prefill;
+        }
     }
 
     pub(super) fn imported(&self) -> bool {
@@ -3168,7 +3203,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// retained KV prefix cache (`CacheKind::Prefix`).
     ///
     /// Marks `drafter_yield.yielded = true` and `pressure_yielded = true` with
-    /// backed-off idle re-probe gated on headroom (`drafter_fits_without_pressure`)
+    /// backed-off idle re-probe gated on headroom (`drafter_restore_deficit`)
     /// so the drafter never oscillates while tight VRAM pressure stands.
     ///
     /// Returns `Ok(freed_bytes)` (`> 0` when device VRAM was freed, `0` when
@@ -3185,6 +3220,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let expected_bytes = self.head_component.resident_device_bytes(&device_store);
         if expected_bytes == 0 {
             return Ok(0);
+        }
+        let freed_bytes = self.shrink_bank_for_drafter(bindings, expected_bytes, reason)?;
+        if freed_bytes >= expected_bytes {
+            return Ok(freed_bytes);
         }
         let before = self.resources.ledgers().device().estimate().held_now();
         if !self.yield_drafter_for_bank(bindings)? {
@@ -3219,8 +3258,87 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         Ok(freed_bytes)
     }
 
+    fn partial_bank(&self) -> Option<(&dyn super::ElasticBank, &crate::planning::ExpertBankPlan)> {
+        self.family
+            .expert_bank()
+            .zip(self.expert_bank_plan())
+            .filter(|(bank, _)| !self.is_bank_whole_resident(*bank))
+    }
+
+    fn drafting_outpaces(
+        &self,
+        (bank, plan): (&dyn super::ElasticBank, &crate::planning::ExpertBankPlan),
+        beside: u64,
+        alone: u64,
+    ) -> Result<Option<bool>, DomainError> {
+        let Some(measured) = self.drafter_yield.drafting else {
+            return Ok(None);
+        };
+        let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+        let step = |slots| self.decode_step_seconds(&plan.held_slots_runtime(slots, host_slots));
+        Ok(match (step(measured.slots)?, step(beside)?, step(alone)?) {
+            (Some(at_slots), Some(smaller), Some(larger)) => Some(measured.outpaces(at_slots, smaller, larger)),
+            _ => None,
+        })
+    }
+
+    fn bank_slots_without(plan: &crate::planning::ExpertBankPlan, slots: u64, bytes: u64) -> Option<u64> {
+        let charge = |slots| {
+            plan.resident_charge(slots)
+                .expect("invariant violated: a bank plan charges every size within its ceiling")
+        };
+        let kept = charge(slots)
+            .saturating_sub(charge(plan.floor()))
+            .checked_sub(bytes)?;
+        let beside = crate::experts::derived::slots_within(kept, (plan.floor(), slots), &|slots| {
+            Ok::<_, std::convert::Infallible>(charge(slots))
+        })
+        .unwrap_or_else(|never| match never {});
+        Some(beside)
+    }
+
+    fn reclaim_bank_for_drafter(&mut self, bytes: u64) -> u64 {
+        let freed = self.resources.ledgers().device().reclaim_kinds(
+            bytes,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Bank,
+        );
+        self.invalidate_decode_price_cache();
+        freed
+    }
+
+    fn shrink_bank_for_drafter(
+        &mut self,
+        bindings: &mut StateBindings,
+        bytes: u64,
+        reason: &'static str,
+    ) -> Result<u64, DomainError> {
+        let Some((bank, plan)) = self.partial_bank() else {
+            return Ok(0);
+        };
+        let slots = bank.slots();
+        let Some(beside) = Self::bank_slots_without(plan, slots, bytes) else {
+            return Ok(0);
+        };
+        let alone = self.bank_slots_after_drafter_yield(plan, slots, bytes);
+        if self.drafting_outpaces((bank, plan), beside, alone)? != Some(true) || self.unchained(bindings).is_none() {
+            return Ok(0);
+        }
+        self.conclude_chain()?;
+        let freed = self.reclaim_bank_for_drafter(bytes);
+        tracing::info!(
+            reason,
+            freed_bytes = freed,
+            from = slots,
+            to = beside,
+            alone,
+            "expert bank gave way to the drafter under memory pressure"
+        );
+        Ok(freed)
+    }
+
     /// Yield a runtime-yieldable optional drafter under memory pressure. If
-    /// VRAM was freed while `requires_head` is true, returns
+    /// it yielded while `requires_head` is true, returns
     /// `Err(DomainError::Capacity)` so the caller aborts the head-requiring
     /// operation and the scheduler immediately re-selects plain work without
     /// evicting `IdleClass` or `Prefix`.
@@ -3231,7 +3349,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         requires_head: bool,
     ) -> Result<u64, DomainError> {
         let freed = self.yield_drafter_under_pressure(bindings, reason)?;
-        if freed > 0 && requires_head {
+        if freed > 0 && requires_head && self.drafter_yield.is_yielded() {
             return Err(DomainError::Capacity(crate::CapacityError::new(
                 crate::ResourceKind::DeviceMemory,
                 freed,
@@ -3337,7 +3455,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                 }
             }
-            self.maybe_open_drafter_reprobe_at_idle();
+            self.maybe_open_drafter_reprobe_at_idle()?;
             return Ok(self.drafter_yield.yielded);
         }
 
@@ -3412,6 +3530,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             }
         };
+
+        if let Some(measured) = MeasuredDrafting::of(&signal, current_slots) {
+            self.drafter_yield.drafting = Some(measured);
+        }
 
         // Trigger A: sustained plain decode -> yield drafter so freed VRAM/UMA
         // grows a partial expert bank meaningfully (or unlocks `Whole`), or at
@@ -3623,23 +3745,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         needed_after <= limit.saturating_sub(plan.prefill_idle_class_bytes)
     }
 
-    /// Whether restoring a pressure-yielded drafter's device footprint fits
-    /// within the device store's hold limit (`min(bank_hold_ceiling, cap)` for
+    /// Bytes by which restoring a pressure-yielded drafter's device footprint
+    /// exceeds the device store's hold limit (`min(bank_hold_ceiling, cap)` for
     /// banked loads, or `min(budget, cap)` for unbanked loads) WITHOUT
     /// detaching warm `IdleClass` (`CacheKind::GraphSlots`) or evicting
-    /// retained `CacheKind::Prefix`.
-    fn drafter_fits_without_pressure(&self) -> bool {
+    /// retained `CacheKind::Prefix`; none while the store is over its reserve.
+    fn drafter_restore_deficit(&self) -> Option<u64> {
         let drafter_bytes = self
             .head_component
             .own_bytes()
             .unwrap_or(0)
             .max(self.drafter_yield.yielded_bytes);
         if drafter_bytes == 0 {
-            return true;
+            return Some(0);
         }
         let est = self.resources.ledgers().device().estimate();
         if est.bank_reserve_excess() > 0 {
-            return false;
+            return None;
         }
         let base_ceiling = if self.family.expert_bank().is_some() {
             est.bank_hold_ceiling()
@@ -3658,17 +3780,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .expert_bank_plan()
             .map_or(0, |plan| plan.prefill_idle_class_bytes);
         let extra_prefill_reserve = prefill_reserve.saturating_sub(self.idle_class.bytes());
-        needed_after <= limit.saturating_sub(extra_prefill_reserve)
+        Some(needed_after.saturating_sub(limit.saturating_sub(extra_prefill_reserve)))
+    }
+
+    fn bank_gives_way_to_restored(&self, bytes: u64) -> Result<bool, DomainError> {
+        let Some((bank, plan)) = self.partial_bank() else {
+            return Ok(false);
+        };
+        let slots = bank.slots();
+        let Some(beside) = Self::bank_slots_without(plan, slots, bytes) else {
+            return Ok(false);
+        };
+        Ok(self.drafting_outpaces((bank, plan), beside, slots)? == Some(true))
     }
 
     /// Open a pending runtime-yield restore or backed-off re-probe window at
     /// a clean idle request boundary (`self.requests.is_empty()`), so restoring
     /// the drafter never interrupts an active decode stream with a synchronous
     /// bank shrink / `IdleClass` eviction / CUDA graph re-recording stall.
-    pub(super) fn maybe_open_drafter_reprobe_at_idle(&mut self) {
+    pub(super) fn maybe_open_drafter_reprobe_at_idle(&mut self) -> Result<(), DomainError> {
         if !self.drafter_yield.yielded || !self.requests.is_empty() {
-            return;
+            return Ok(());
         }
+        let mut deficit = 0;
         let decode_steps = self.served.borrow().decode_steps;
         let current_slots = self.family.expert_bank().map_or(0, |b| b.slots());
         if let Some(bank) = self.family.expert_bank() {
@@ -3685,10 +3819,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             && decode_steps >= self.drafter_yield.next_reprobe_at_steps;
         if !counterfactual_revert {
             if !speculative_reprobe_due {
-                return;
+                return Ok(());
             }
-            if self.drafter_yield.pressure_yielded && !self.drafter_fits_without_pressure() {
-                return;
+            if self.drafter_yield.pressure_yielded {
+                let Some(bytes) = self.drafter_restore_deficit() else {
+                    return Ok(());
+                };
+                if bytes > 0 && !self.bank_gives_way_to_restored(bytes)? {
+                    return Ok(());
+                }
+                deficit = bytes;
             }
             if self
                 .family
@@ -3696,8 +3836,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .is_some_and(|bank| self.is_bank_whole_resident(bank))
                 && !self.drafter_fits_beside_whole_bank()
             {
-                return;
+                return Ok(());
             }
+        }
+        if deficit > 0 {
+            if self.reclaim_bank_for_drafter(deficit) < deficit {
+                return Ok(());
+            }
+            self.head_component.reserve_parked();
         }
         self.drafter_yield.yielded = false;
         self.drafter_yield.pressure_yielded = false;
@@ -3714,6 +3860,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             backoff = self.drafter_yield.backoff,
             "runtime drafter yield re-probe window opened at idle"
         );
+        Ok(())
     }
 
     /// Park (discrete GPU, `ParkReason::RuntimeYield`, reserving 0 VRAM bytes)

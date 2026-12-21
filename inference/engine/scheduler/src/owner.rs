@@ -4202,8 +4202,9 @@ impl<F: ProgramFamily> Service<F> {
                                     self.sync_drafter_yielded_round(&round);
                                     self.advance_epoch();
                                     let _ = self.domain.close_unchained_group();
-                                    if group_.lane() == crate::domain::DomainLane::Head
-                                        || magnitude_executor::operations_require_head(group_.operations())
+                                    if self.domain.drafter_is_runtime_yielded()
+                                        && (group_.lane() == crate::domain::DomainLane::Head
+                                            || magnitude_executor::operations_require_head(group_.operations()))
                                     {
                                         submit_retries = 0;
                                         submit_exhausted.clear();
