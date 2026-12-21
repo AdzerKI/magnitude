@@ -2574,6 +2574,7 @@ impl ExpertStep {
             mirror: None,
             overflow: Arc::new(crate::experts::overflow::HostOverflow::empty()),
             promoted: Default::default(),
+            gates: Default::default(),
             copy: std::sync::Mutex::new(None),
         })
     }

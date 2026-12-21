@@ -1322,7 +1322,7 @@ impl Directory {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
             self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
-            self.reserve[group] = budget.demand_floor;
+            self.reserve[group] = budget.reserve();
         }
         self.reserve[group] = self.reserve[group].min(most_reserved(capacity, members));
         {
@@ -1337,9 +1337,10 @@ impl Directory {
     }
 
     /// Configure the single-owner [`DecodeTransientBudget`] for every group on
-    /// a discrete-GPU tiered bank and wire `Directory::reserve(group, demand_floor)`
-    /// so `demand_free_floor() == demand_floor` and
-    /// `demand_replenish_target() == demand_floor + promote_headroom`.
+    /// a discrete-GPU tiered bank and wire
+    /// `Directory::reserve(group, demand_floor + promote_headroom)` so the pool
+    /// leaves `demand_replenish_target()` records to the replenish it keeps free
+    /// and `demand_free_floor() == demand_floor`.
     pub(in crate::experts) fn configure_decode_budget(
         &mut self,
         m_active: usize,
@@ -1358,7 +1359,8 @@ impl Directory {
     }
 
     fn reserve_decode(&mut self, group: usize) {
-        self.reserve(group, self.decode_budget[group].demand_floor);
+        let most = most_reserved(self.capacity(group), self.homes[group].len());
+        self.reserve(group, self.decode_budget[group].reserve().min(most));
     }
 
     /// Whether `group`'s current backed bank record count is large enough to
