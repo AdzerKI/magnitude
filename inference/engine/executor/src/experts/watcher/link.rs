@@ -394,6 +394,7 @@ impl LinkMover {
                     && core.directory.tier_record(layer, expert).is_some()
                     && core.directory.reuse_now().in_top(layer, expert);
                 if !kept {
+                    shared.gated("dropped");
                     core.directory.unpromoted(group, record);
                     moved = true;
                 }
@@ -881,8 +882,7 @@ impl LinkMover {
             directory.retire_graces(progress, &core.steps);
         }
         shared.promoted.store(directory.asked(), std::sync::atomic::Ordering::Relaxed);
-        let (wanted, earning) = directory.weighed();
-        for (name, count) in [("wanted", wanted), ("earning", earning)] {
+        for (name, count) in directory.weighed().gates() {
             let gate = super::PROMOTION_GATES.iter().position(|gate| *gate == name).expect("a promotion gate's name");
             shared.gates[gate].store(count, std::sync::atomic::Ordering::Relaxed);
         }

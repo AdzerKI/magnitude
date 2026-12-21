@@ -510,7 +510,7 @@ pub(super) struct Directory {
     copy_hits: Vec<Option<f64>>,
     /// The promotions asked since the load ([`Self::asked`]).
     asked: u64,
-    weighed: (u64, u64),
+    weighed: Weighed,
     /// The load's time: the token clock, and the turnover of each group's
     /// tiers (tier 0 the bank beside a host tier, or the one store; tier 1
     /// the host tier beside a bank), each of its records present
@@ -859,6 +859,33 @@ struct Earning {
     withheld: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Weighed {
+    wanted: u64,
+    earning: u64,
+    budget: u64,
+    unfree: u64,
+    reserved: u64,
+    release_budget: u64,
+    covered: u64,
+    released: u64,
+}
+
+impl Weighed {
+    pub fn gates(&self) -> [(&'static str, u64); 8] {
+        [
+            ("wanted", self.wanted),
+            ("earning", self.earning),
+            ("budget", self.budget),
+            ("unfree", self.unfree),
+            ("reserved", self.reserved),
+            ("release_budget", self.release_budget),
+            ("covered", self.covered),
+            ("released", self.released),
+        ]
+    }
+}
+
 /// What a group's promotions may displace ([`Directory::victims`]).
 struct Victims {
     /// The records releases take, the least ranked first.
@@ -1113,7 +1140,7 @@ impl Directory {
             observed_p_miss,
             copy_hits: vec![None; layers.len()],
             asked: 0,
-            weighed: (0, 0),
+            weighed: Weighed::default(),
             time,
             write_backs: vec![None; layers.len()],
             backs: HashMap::new(),
@@ -1354,6 +1381,10 @@ impl Directory {
             self.decode_budget[group] = budget;
             self.reserve(group, budget.reserve());
         }
+    }
+
+    fn reserve_decode(&mut self, group: usize) {
+        self.reserve(group, self.decode_budget[group].demand_floor);
     }
 
     /// Whether `group`'s current backed bank record count is large enough to
@@ -2675,13 +2706,13 @@ impl Directory {
                         .collect::<Vec<_>>();
                     (wanted, false)
                 };
-                self.weighed.0 += wanted.len() as u64;
+                self.weighed.wanted += wanted.len() as u64;
                 let victim_most = wanted.len().min(budget_left).saturating_add(self.reserve[group]);
                 let victims = self.victims(&reuse, group, &members, victim_most, lending);
                 let priced = self.earning(&reuse, group, wanted, &victims.floor, lending);
                 (victims.released, priced, truncated)
             };
-            self.weighed.1 += priced.earning.len() as u64;
+            self.weighed.earning += priced.earning.len() as u64;
             withheld |= priced.withheld || (truncated && priced.earning.len() <= budget_left);
             let wanted = priced.earning;
             let take = wanted.len().min(budget_left);
@@ -2703,6 +2734,9 @@ impl Directory {
             let demand_reserve = self.demand_replenish_target(group);
             let available = total_free.saturating_sub(demand_reserve);
             let count = take.min(available);
+            self.weighed.budget += (wanted.len() - take) as u64;
+            self.weighed.unfree += take.saturating_sub(total_free) as u64;
+            self.weighed.reserved += (take.min(total_free) - count) as u64;
             // Match each wanted expert to its own free NON-LENT home record first
             // (never stealing a lent record while permanent non-lent records exist),
             // then pair remaining experts with remaining non-lent records, then lent.
@@ -2742,6 +2776,8 @@ impl Directory {
             let want_releases = short.min(budget_left);
             capped |= short > budget_left;
             let releases = (self.reserve[group] + want_releases).saturating_sub(covering);
+            self.weighed.release_budget += (short - want_releases) as u64;
+            self.weighed.covered += (self.reserve[group] + want_releases - releases) as u64;
             if releases == 0 {
                 continue;
             }
@@ -2754,6 +2790,7 @@ impl Directory {
                     .map(|(Ranked { layer, expert, .. }, record)| (record, exits.leaving((layer, expert))))
                     .collect()
             };
+            self.weighed.released += to_release.len() as u64;
             for (record, leaving) in to_release {
                 let (layer, expert) = leaving.staged;
                 let exit = self.exit(group, record, leaving);
@@ -3048,7 +3085,7 @@ impl Directory {
         self.asked
     }
 
-    pub fn weighed(&self) -> (u64, u64) {
+    pub fn weighed(&self) -> Weighed {
         self.weighed
     }
 
