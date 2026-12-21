@@ -127,7 +127,24 @@ impl StepCost {
     }
 }
 
-pub const PROMOTION_GATES: [&str; 9] = ["turns", "held", "unpriced", "prompt", "deferred", "full", "unchanged", "wanted", "earning"];
+pub const PROMOTION_GATES: [&str; 16] = [
+    "turns",
+    "held",
+    "unpriced",
+    "prompt",
+    "deferred",
+    "full",
+    "unchanged",
+    "dropped",
+    "wanted",
+    "earning",
+    "budget",
+    "unfree",
+    "reserved",
+    "release_budget",
+    "covered",
+    "released",
+];
 
 /// What steps have cost the load: each streamed layer's sums, in decoder
 /// order, its decode requests' demand reads and what its volume delivered

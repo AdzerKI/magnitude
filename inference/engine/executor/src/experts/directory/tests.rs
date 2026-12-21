@@ -2401,6 +2401,56 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
 }
 
 #[test]
+fn a_want_beside_the_decode_reserve_releases_its_victim_at_any_copy_budget() {
+    use crate::experts::host_records::{Claim, Taking};
+
+    let experts = 64usize;
+    let k = 8usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let host = HostTier {
+        records: vec![experts as u32],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier {
+            bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
+            lent: (0, 0),
+            stage_slots: vec![0],
+        },
+    };
+    let mut directory = Directory::new(&[32], &[0], &[experts], host);
+    directory.configure_decode_budget(1, k, 1);
+    for expert in 0..experts {
+        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("the host tier holds every expert");
+        };
+        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
+    }
+    directory.price_copies(0, Some(0.0));
+    let first: Vec<usize> = (0..16).collect();
+    for step in 1..=16 {
+        log(&directory, step, 0, &first);
+    }
+    loop {
+        let asked = directory.promote();
+        if asked.promotions.is_empty() && asked.releases.is_empty() {
+            break;
+        }
+        asked.promotions.iter().for_each(|promotion| {
+            directory.complete(promotion);
+        });
+        directory.drain(Point::START, &steps());
+    }
+    assert!(directory.bank_free_count(0) >= directory.demand_replenish_target(0));
+    let next: Vec<usize> = (16..32).collect();
+    for step in 17..=80 {
+        log(&directory, step, 0, &next);
+    }
+    let asked = steps().unbegun(|at| directory.promotions(at, 1));
+    assert_eq!(asked.promotions.len() + asked.releases.len(), 1, "a want at a copy budget of one moves the bank by one");
+}
+
+#[test]
 fn tiny_vram_borrows_stage_idle_without_promotion_and_returns_to_stage_idle() {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::reuse::Evidence;
