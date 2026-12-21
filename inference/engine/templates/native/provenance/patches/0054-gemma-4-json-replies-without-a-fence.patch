@@ -1,0 +1,39 @@
+Let a Gemma 4 JSON reply come with or without a Markdown code fence.
+The grammar required ```json around every reply constrained by a schema, as the generic analysis does only when bare
+JSON tool calls share the turn. Both forms are now admitted, alone and beside tool calls. The fence stays outside the
+content.
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -450,12 +450,14 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+         auto consume_empty_channels = p.gbnf(p.zero_or_more(p.literal("<|channel>") + p.negate(p.literal("thought"))), "");
+         auto thought = (p.peek(p.literal("<|channel>")) + consume_empty_channels + p.ref("thought")) | p.negate(p.literal("<|channel>"));
+ 
++        auto json_reply = [&]() {
++            auto value = p.rule("response-format-value",
++                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++            return p.rule("response-format", (p.literal("```json") << value << p.literal("```")) | value);
++        };
++
+         if (has_response_format && !has_tool_calls) {
+-            auto response_format = p.rule("response-format",
+-                p.literal("```json") <<
+-                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
+-                p.literal("```"));
+-            return start + p.gbnf(p.optional(thought), "thought?") + p.space() + response_format;
++            return start + p.gbnf(p.optional(thought), "thought?") + p.space() + json_reply();
+         }
+ 
+         if (has_tool_calls) {
+@@ -521,11 +523,7 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+                 auto after_closed = p.space() + tool_call;
+                 std::string after_closed_gbnf = "space tool-call";
+                 if (!require_tools) {
+-                    auto response_format = p.rule("response-format",
+-                        p.literal("```json") <<
+-                        p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
+-                        p.literal("```"));
+-                    after_closed      = p.space() + (tool_call | response_format);
++                    after_closed      = p.space() + (tool_call | json_reply());
+                     after_closed_gbnf = "space (tool-call | response-format)";
+                 }
+                 auto thought_turn = extract_reasoning

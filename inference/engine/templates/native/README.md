@@ -232,6 +232,11 @@ to eliminate GBNF overlap and streaming retraction, omits redundant leading `spa
 wildcards in `muse-glimmer.cpp`, aligns Gemma 4's `REQUIRED` PEG parser with its GBNF, and gates
 DeepSeek V4/V4.1 `response_format` Jinja context injection on `!require_tools`.
 
+Patch 0054 lets a Gemma 4 JSON reply come with or without a Markdown code fence, as the generic
+analysis already does. The grammar required the fence, so every constrained reply opened with
+`` ```json `` even where the model answers with the bare value. The fence stays outside the reply's
+content.
+
 Patch 0046 removes redundant trailing/surrounding `space` around greedy `until`/`until_one_of`
 scanners in `qwen3-coder.cpp`, `deepseek.cpp`, `gigachat-v3.cpp`, and `minicpm5.cpp`, and filters
 subsumed superstring delimiters in `gbnf_excluding_grammar` (`common/peg-parser.cpp`). Appending

@@ -1619,9 +1619,17 @@ fn tools_and_json_schema_handle_thinking_modes_and_interrupted_thoughts() {
         .description()
         .generation_prefix
         .ends_with("<|channel>thought\n<channel|>"));
-    let gemma_off_json = parse(&gemma_off_prep, "```json\n{\"answer\":\"ok\"}\n```").unwrap();
-    assert_eq!(gemma_off_json.reasoning, "");
-    assert_eq!(gemma_off_json.content.trim(), r#"{"answer":"ok"}"#);
+    for output in ["```json\n{\"answer\":\"ok\"}\n```", "{\"answer\":\"ok\"}"] {
+        let gemma_off_json = parse(&gemma_off_prep, output).unwrap();
+        assert_eq!(gemma_off_json.reasoning, "");
+        assert_eq!(gemma_off_json.content.trim(), r#"{"answer":"ok"}"#);
+    }
+    gemma_off.tools.clear();
+    gemma_off.json_schema = Some(json!({"type": "integer", "enum": [0, 1, 2]}));
+    let gemma_choice = gemma.prepare(&gemma_off).unwrap();
+    for output in ["```json\n2\n```", "2"] {
+        assert_eq!(parse(&gemma_choice, output).unwrap().content.trim(), "2");
+    }
 
     // 5. DeepSeek V4 additional_context: response_format injected for AUTO/NONE, omitted for REQUIRED.
     let dsv4_source = r#"{%- set dsml_token = "｜DSML｜" -%}

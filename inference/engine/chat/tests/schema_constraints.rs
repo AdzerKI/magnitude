@@ -104,6 +104,22 @@ impl JsonOutput {
     }
 }
 
+#[test]
+fn gemma4_json_output_is_admitted_with_and_without_a_code_fence() {
+    let (_, source) = ASSETS.iter().find(|(name, _)| *name == "Gemma 4").unwrap();
+    let mut output = JsonOutput {
+        bundle: bundle(source),
+        ..JsonOutput::new()
+    };
+    let prepared = output.prepare(json!({"type": "integer", "enum": [0, 1, 2]}));
+    for text in ["2", "```json\n2\n```"] {
+        assert!(output.accepts(&prepared, text), "{text}");
+    }
+    for text in ["3", "```json\n3\n```", "```json\n2", "2\n```", "two"] {
+        assert!(!output.accepts(&prepared, text), "{text}");
+    }
+}
+
 fn relaxations(prepared: &PreparedChat) -> &[Relaxation] {
     &prepared.native().description().relaxations
 }

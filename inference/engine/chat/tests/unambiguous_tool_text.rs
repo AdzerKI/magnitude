@@ -567,6 +567,16 @@ fn tools_and_json_schema_have_zero_character_lexemes_across_families() {
             rejected_auto: &["<|channel>thought\nStill thinking", "<|channel>thought\nPlan.<channel|>plain prose"],
         },
         Case {
+            name: "gemma4-bare-json",
+            source: GEMMA4,
+            bos: "<bos>",
+            eos: "<eos>",
+            enable_thinking: Some(false),
+            tool_out: "<|tool_call>call:tool_call{arguments:{nested:{k:1}},name:<|\"|>ls<|\"|>}<tool_call|>",
+            json_out: "{\"answer\":\"ok\",\"meta\":{\"a\":1}}",
+            rejected_auto: &["plain prose", "```json\n{\"answer\":\"ok\",\"meta\":{\"a\":1}}"],
+        },
+        Case {
             name: "gpt-oss",
             source: GPT_OSS,
             bos: "",
