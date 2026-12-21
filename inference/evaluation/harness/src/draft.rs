@@ -11,6 +11,7 @@
 use crate::artifacts::Artifacts;
 use crate::engine::{self, Engine, EngineOptions, Load, text};
 use crate::render::Rendered;
+use crate::steps::attribution;
 use magnitude_engine::options::{ModelMethod, ResolvedMethod};
 use magnitude_executor::{
     Demand, DraftForm, FeatureReader, FeatureSpan, HeadPhase, Operation, Outcome,
@@ -31,8 +32,24 @@ pub struct DraftOptions {
     /// Proposals per draft; the catalog drafter's own width when absent.
     pub proposals: Option<u8>,
     /// Time each anchor's draft, its verification and one plain decode step
-    /// on the device, per submission (a diagnostic).
-    pub attribute: bool,
+    /// on the device, per submission or by entry (a diagnostic).
+    pub attribute: Option<TraceDetail>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Missed {
+    cpu: u64,
+    link: u64,
+}
+
+impl Missed {
+    fn of(engine: &Engine) -> Self {
+        let costs = engine.domain.expert_costs();
+        costs.iter().flat_map(|costs| &costs.layers).fold(Self::default(), |missed, layer| Self {
+            cpu: missed.cpu + layer.sited,
+            link: missed.link + (layer.misses - layer.sited),
+        })
+    }
 }
 
 /// Draft at every lane's anchors, writing one JSON line per anchor to
@@ -173,7 +190,7 @@ fn draft_at(
     drafter: Drafter,
     tokens: &[TokenId],
     anchor: usize,
-    attribute: bool,
+    attribute: Option<TraceDetail>,
 ) -> Result<Drafted, String> {
     let mut sequence = engine.open_sequence()?;
     // The target takes the committed tokens; every row's features condition
@@ -245,10 +262,10 @@ fn draft_at(
         form: drafter.form,
     };
     let trace = attribute
-        .then(|| engine.device().trace_submissions(TraceDetail::Submissions))
+        .map(|detail| engine.device().trace_submissions(detail))
         .transpose()
         .map_err(|error| error.to_string())?;
-    let phase = |start: f64| -> Result<Value, String> {
+    let phase = |engine: &Engine, (start, missed): (f64, Missed)| -> Result<Value, String> {
         let Some(trace) = &trace else {
             return Ok(Value::Null);
         };
@@ -258,13 +275,18 @@ fn draft_at(
             .iter()
             .map(|submission| submission.device.1 - submission.device.0)
             .sum::<f64>();
+        let now = Missed::of(engine);
         Ok(json!({
             "wall_ms": (end - start) * 1e3,
             "device_ms": device * 1e3,
             "submissions": submissions.len(),
+            "cpu_misses": now.cpu - missed.cpu,
+            "link_misses": now.link - missed.link,
+            "entries": (attribute == Some(TraceDetail::Launches)).then(|| attribution(&submissions, 1)),
         }))
     };
-    let draft_start = host_seconds();
+    let begin = |engine: &Engine| (host_seconds(), Missed::of(engine));
+    let draft_start = begin(engine);
     let Outcome::Head { proposals, .. } = engine.head(operation, 1)? else {
         return Err("a draft returns proposals".into());
     };
@@ -272,7 +294,7 @@ fn draft_at(
         .into_iter()
         .map(|guess| guess.token)
         .collect::<Vec<_>>();
-    let draft_phase = phase(draft_start)?;
+    let draft_phase = phase(engine, draft_start)?;
     // The target verifies the anchor and the proposals greedily, in the
     // round generation runs (`RoundState::pass`), which accepts its rows.
     let round = RoundState::pass(
@@ -288,7 +310,7 @@ fn draft_at(
         None,
     )?;
     let operations = [round.forward().clone().into_operation(sequence.request, anchor, None)?];
-    let verify_start = host_seconds();
+    let verify_start = begin(engine);
     let mut bindings = engine.bindings();
     engine.provision(&mut bindings, &operations)?;
     let ReservedResources::Target(reservation) = engine
@@ -317,15 +339,15 @@ fn draft_at(
         engine.domain.reconcile(pending, acceptance.decision()).map_err(text)?;
     }
     engine.between_steps()?;
-    let verify_phase = phase(verify_start)?;
+    let verify_phase = phase(engine, verify_start)?;
     // One plain decode step from the accepted position, for comparison.
-    let plain_phase = if attribute {
+    let plain_phase = if attribute.is_some() {
         sequence.position = anchor + accepted + 1;
         let token = target[accepted];
-        let plain_start = host_seconds();
+        let plain_start = begin(engine);
         let operation = Engine::forward(&sequence, WorkKind::Decode, vec![token], Demand::SELECT);
         engine.step(vec![operation], &mut [&mut sequence], None)?;
-        phase(plain_start)?
+        phase(engine, plain_start)?
     } else {
         Value::Null
     };
