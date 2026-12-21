@@ -121,7 +121,7 @@ pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
 pub(in crate::experts) use resize::CommittedGroupRehome;
 pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, GroupServing, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
-pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
+pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, PROMOTION_GATES, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
 /// A group's host records as a prompt group's lend leaves them: the lent
 /// records it holds claimed, and the records decode keeps experts in
@@ -221,6 +221,7 @@ pub(crate) struct Shared {
     /// The promotions asked since the load, the directory's count
     /// (`Directory::asked`) as residency last published it.
     promoted: std::sync::atomic::AtomicU64,
+    gates: [std::sync::atomic::AtomicU64; PROMOTION_GATES.len()],
     /// What a copy over the link costs, once measured
     /// (`assessment::TierCopyCosts`): what a promotion's copy is priced at.
     copy: Mutex<Option<crate::assessment::TierCopyCosts>>,
@@ -325,6 +326,7 @@ impl Shared {
             landings: Default::default(),
             priced: Mutex::new(None),
             promoted: Default::default(),
+            gates: Default::default(),
             copy: Mutex::new(None),
             lend: Mutex::default(),
             covers: Default::default(),
@@ -769,7 +771,13 @@ impl Shared {
 
     /// What steps have cost the load, the CPU site's serving among it.
     pub fn costs(&self) -> ExpertCosts {
-        self.telemetry.costs(self.compute.site_served(), self.promoted.load(std::sync::atomic::Ordering::Relaxed))
+        let gates = self.gates.each_ref().map(|gate| gate.load(std::sync::atomic::Ordering::Relaxed));
+        self.telemetry.costs(self.compute.site_served(), self.promoted.load(std::sync::atomic::Ordering::Relaxed), gates)
+    }
+
+    fn gated(&self, name: &str) {
+        let gate = PROMOTION_GATES.iter().position(|gate| *gate == name).expect("a promotion gate's name");
+        self.gates[gate].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether no step runs: a gap between flights, where residency may be

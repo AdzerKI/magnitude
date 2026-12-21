@@ -85,6 +85,7 @@ pub(crate) mod transport;
 mod watcher;
 mod yielding;
 
+pub use watcher::PROMOTION_GATES;
 pub use bank::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, LoadComplete, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
 pub(crate) use directory::Ranks;
 pub(crate) use horizon::{RegimeEpoch, RegimeWindow, Tally};
@@ -102,7 +103,7 @@ pub(crate) use bank::cache;
 pub(crate) use source::Records;
 pub use directory::{LayerCurve, MissCurve, RoutedRead};
 #[cfg(feature = "expert-routing")]
-pub use directory::{Recency, replay};
+pub use directory::{Promoted, Promoting, Recency, replay, replay_promoting};
 pub use bank::LoadPools;
 pub(crate) use bank::Places;
 pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, LiveBankStep, PooledRecords, PromptRoutes, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};

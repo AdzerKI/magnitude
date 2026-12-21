@@ -57,10 +57,10 @@ mod execution_path;
 mod experts;
 pub use experts::{
     GroupLend as ExpertGroupLend, ExpertCosts, GroupCost as PromptGroupCost, GroupLayer as PromptGroupLayer, LayerTimeline as PromptLayerTimeline, Span as PromptSpan, StepTimeline as PromptStepTimeline, LayerCost as ExpertLayerCost, LayerExperts,
-    RecordedRoutes, RoutedStep, SITE_TERM_NAMES, SiteServed, StepCost as ExpertStepCost, STEP_TRACE as EXPERT_STEP_TRACE, LayerCurve, MissCurve, RoutedRead,
+    RecordedRoutes, RoutedStep, PROMOTION_GATES, SITE_TERM_NAMES, SiteServed, StepCost as ExpertStepCost, STEP_TRACE as EXPERT_STEP_TRACE, LayerCurve, MissCurve, RoutedRead,
 };
 #[cfg(feature = "expert-routing")]
-pub use experts::{Recency as EvictionRecency, replay as replay_routing};
+pub use experts::{Promoted as PromotedRouting, Promoting as RoutingPromotions, Recency as EvictionRecency, replay as replay_routing, replay_promoting as replay_routing_promotions};
 mod host_tables;
 mod import_transforms;
 mod inventory;
