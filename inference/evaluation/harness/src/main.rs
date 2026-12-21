@@ -251,6 +251,8 @@ enum Command {
         /// on the device (a diagnostic).
         #[arg(long)]
         attribute: bool,
+        #[arg(long, requires = "attribute", help = "Attribute those by entry too, each launch in its own submission")]
+        attribute_launches: bool,
     },
 }
 
@@ -620,6 +622,7 @@ fn run(command: Command) -> Result<(), String> {
             anchors,
             proposals,
             attribute,
+            attribute_launches,
         } => {
             let inputs = Inputs::read(&run, "harness.draft")?;
             let rendered = inputs.render()?;
@@ -632,7 +635,10 @@ fn run(command: Command) -> Result<(), String> {
                     method,
                     anchors,
                     proposals,
-                    attribute,
+                    attribute: attribute.then_some(match attribute_launches {
+                        true => seismic::TraceDetail::Launches,
+                        false => seismic::TraceDetail::Submissions,
+                    }),
                 },
                 &rendered,
                 &inputs.run.path("draft.jsonl"),
