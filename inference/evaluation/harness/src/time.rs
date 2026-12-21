@@ -1362,8 +1362,14 @@ fn measure(
                     (name.to_string(), json!({ "ms_per_step": duration.as_secs_f64() * MS / steps, "us_per_request": per_request(duration) }))
                 })
                 .collect::<serde_json::Map<_, _>>();
+            let gates = magnitude_executor::PROMOTION_GATES
+                .iter()
+                .zip(start.gates.iter().zip(end.gates))
+                .map(|(name, (start, end))| (name.to_string(), json!((end - start) as f64 / steps)))
+                .collect::<serde_json::Map<_, _>>();
             let site = json!({
                 "promotions_per_step": (end.promoted - start.promoted) as f64 / steps,
+                "promotion_gates_per_step": gates,
                 "requests_per_step": served.requests as f64 / steps,
                 "cpu_misses_per_step": sited as f64 / steps,
                 "link_misses_per_step": missed.checked_sub(sited).ok_or("the site served more misses than the window had")? as f64 / steps,
@@ -1502,16 +1508,16 @@ fn selections_digest(selected: &[u8], steps: usize, sequences: usize) -> String 
 /// A streamed decode cell's bank as its record names it: each group's
 /// records, each streamed layer's group, a layer's experts, and what each
 /// layer held as decode began.
-struct BankShape {
-    records: Vec<usize>,
-    layers: Vec<usize>,
-    stacks: Vec<usize>,
-    experts: usize,
-    held: Vec<Vec<usize>>,
+pub(crate) struct BankShape {
+    pub(crate) records: Vec<usize>,
+    pub(crate) layers: Vec<usize>,
+    pub(crate) stacks: Vec<usize>,
+    pub(crate) experts: usize,
+    pub(crate) held: Vec<Vec<usize>>,
 }
 
 impl BankShape {
-    fn of(bank: &Value) -> Result<Self, String> {
+    pub(crate) fn of(bank: &Value) -> Result<Self, String> {
         fn field<T: serde::de::DeserializeOwned>(bank: &Value, name: &str) -> Result<T, String> {
             serde_json::from_value(bank[name].clone()).map_err(|error| format!("the bank's {name}: {error}"))
         }
@@ -1531,9 +1537,31 @@ impl BankShape {
     }
 }
 
+pub(crate) struct StackRouting {
+    pub(crate) groups: Vec<usize>,
+    pub(crate) held: Vec<Vec<usize>>,
+    pub(crate) reads: Vec<magnitude_executor::RoutedRead>,
+}
+
+impl StackRouting {
+    pub(crate) fn of(layers: &[usize], stacks: &[usize], held: &[Vec<usize>], reads: &[magnitude_executor::RoutedRead]) -> Self {
+        let count = stacks.iter().copied().max().map_or(0, |most| most + 1);
+        let (mut groups, mut stack_held) = (vec![0; count], vec![Vec::new(); count]);
+        let mut seen = vec![false; count];
+        for (layer, &stack) in stacks.iter().enumerate() {
+            if !std::mem::replace(&mut seen[stack], true) {
+                groups[stack] = layers[layer];
+                stack_held[stack] = held[layer].clone();
+            }
+        }
+        let reads = reads.iter().map(|read| magnitude_executor::RoutedRead { layer: stacks[read.layer], ..read.clone() }).collect();
+        Self { groups, held: stack_held, reads }
+    }
+}
+
 /// A decode cell's expert steps: its warm steps', then its measured steps',
 /// in order.
-fn expert_steps(detail: &Value) -> Result<(Vec<&Value>, Vec<&Value>), String> {
+pub(crate) fn expert_steps(detail: &Value) -> Result<(Vec<&Value>, Vec<&Value>), String> {
     let warm = detail["warm_expert_steps"].as_array().ok_or("the cell has no warm expert steps")?;
     let measured = detail["steps"].as_array().ok_or("the cell has no steps")?;
     Ok((warm.iter().collect(), measured.iter().map(|step| &step["expert_step"]).collect()))
@@ -1541,7 +1569,7 @@ fn expert_steps(detail: &Value) -> Result<(Vec<&Value>, Vec<&Value>), String> {
 
 /// Every decode step's routing at each streamed layer, the steps in order,
 /// each step's layers in decoder order, from its routing records.
-fn decode_reads(warm: &[&Value], measured: &[&Value]) -> Result<Vec<magnitude_executor::RoutedRead>, String> {
+pub(crate) fn decode_reads(warm: &[&Value], measured: &[&Value]) -> Result<Vec<magnitude_executor::RoutedRead>, String> {
     let mut reads = Vec::new();
     for step in warm.iter().chain(measured) {
         let sequence = step["sequence"].as_u64().ok_or("an expert step without its sequence")?;
@@ -2098,27 +2126,7 @@ fn streamed_bar(
     // like the rest, since they are what these steps could reach. Bélády
     // within the window is exact without the reads past
     // it, which no miss the window counts depends on.
-    // Map logical layers onto their physical expert stacks for directory replay
-    // (identity on non-looped models; deduplicates shared physical stacks on
-    // looped-core models so Pass 2/3 visits hit the same physical bank stack).
-    let num_stacks = stacks.iter().copied().max().map_or(0, |m| m + 1);
-    let mut stack_groups = vec![0usize; num_stacks];
-    let mut stack_held = vec![Vec::new(); num_stacks];
-    let mut seen_stack = vec![false; num_stacks];
-    for (layer, &stack) in stacks.iter().enumerate() {
-        if !seen_stack[stack] {
-            seen_stack[stack] = true;
-            stack_groups[stack] = layers[layer];
-            stack_held[stack] = held[layer].clone();
-        }
-    }
-    let stack_reads: Vec<magnitude_executor::RoutedRead> = reads
-        .iter()
-        .map(|r| magnitude_executor::RoutedRead {
-            layer: stacks[r.layer],
-            ..r.clone()
-        })
-        .collect();
+    let StackRouting { groups: stack_groups, held: stack_held, reads: stack_reads } = StackRouting::of(&layers, &stacks, &held, &reads);
     let replayed = |recency| -> Result<Vec<Vec<OracleLayer>>, Unjudged> {
         let replayed = replay_routing(&records, &stack_groups, experts, &stack_held, &stack_reads, recency)?;
         Ok(reads[first..]

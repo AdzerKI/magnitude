@@ -1,5 +1,6 @@
-use super::{Directory, Ending, HostTier, Point};
+use super::{Directory, Ending, HostRecord, HostTier, Point};
 use crate::experts::horizon::{Advance, Tokens};
+use crate::experts::host_records::{Claim, Taking};
 use crate::experts::reuse::Reuse;
 use crate::experts::watcher::{ScratchGroup, Step, Steps};
 use crate::experts::watcher::low_word;
@@ -144,4 +145,86 @@ pub fn replay(
         .map(|layer| (0..experts).filter(|&expert| directory.held(layer, expert).is_some()).collect())
         .collect();
     Ok(Replayed { misses, held })
+}
+
+#[cfg(any(test, feature = "expert-routing"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Promoting {
+    pub budget: usize,
+    pub most: usize,
+    pub hits: f64,
+}
+
+#[cfg(any(test, feature = "expert-routing"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Promoted {
+    pub misses: Vec<u64>,
+    pub promotions: Vec<u64>,
+}
+
+#[cfg(any(test, feature = "expert-routing"))]
+pub fn replay_promoting(
+    records: &[usize],
+    layers: &[usize],
+    experts: usize,
+    held: &[Vec<usize>],
+    reads: &[RoutedRead],
+    promoting: Promoting,
+) -> Result<Promoted, String> {
+    if held.len() != layers.len() {
+        return Err(format!("{} layers hold experts, of {}", held.len(), layers.len()));
+    }
+    let mut tier = vec![0; records.len()];
+    layers.iter().for_each(|&group| tier[group] += experts as u32);
+    let mut directory = Directory::new(records, layers, &vec![experts; layers.len()], HostTier::replay(tier));
+    let steps = Steps::new(crate::planning::FlightDepth::SERIAL, 1, super::exchange::Pulse::new());
+    for layer in 0..layers.len() {
+        directory.price_copies(layer, Some(promoting.hits));
+        for expert in 0..experts {
+            let Claim::Taken(grant) = directory.claim_landing_unconditional(layer, expert, Taking::Out) else {
+                return Err(format!("layer {layer}'s host tier holds no record for expert {expert}"));
+            };
+            directory.landed(layer, HostRecord(grant.record()), expert, None);
+        }
+    }
+    for (layer, experts) in held.iter().enumerate() {
+        directory
+            .place(Point::whole(0, layer, 0), ScratchGroup::at(0, 1), layer, &[], experts, |_| 0)
+            .ok_or_else(|| format!("layer {layer}'s group holds fewer records than it held"))?;
+    }
+    directory.retire(Point::whole(0, usize::MAX, Step::MAX), |_, _| 0, |_| Ending::Ended, &steps);
+    let mut promoted = Promoted { misses: vec![0; reads.len()], promotions: Vec::new() };
+    let mut position = 0;
+    let mut ticket = 0;
+    for step in reads.chunk_by(|a, b| a.sequence == b.sequence) {
+        directory.time().lock().register(step[0].sequence, Advance::Known(Tokens::new(1.0)));
+        for read in step {
+            promoted.misses[position] = read.experts.iter().filter(|&&expert| directory.held(read.layer, expert).is_none()).count() as u64;
+            position += 1;
+            let mut experts = read.experts.clone();
+            experts.sort_unstable();
+            experts.dedup();
+            Reuse::of(&directory.ranking).read(&RoutedRead { experts, ..read.clone() }, None, crate::experts::reuse::Evidence::Decode);
+        }
+        let progress = Point::whole(step[0].sequence + 1, 0, step[0].sequence + 1);
+        let mut copied = 0;
+        while copied < promoting.most {
+            directory.drain(progress, &steps);
+            let asked = steps.unbegun(|at| directory.promotions(at, promoting.budget.min(promoting.most - copied)));
+            if asked.promotions.is_empty() && asked.releases.is_empty() {
+                break;
+            }
+            let mut completed = Vec::new();
+            for (group, record, (layer, expert)) in directory.queued() {
+                let host = directory.hold_tier(layer, expert).ok_or_else(|| format!("layer {layer}'s expert {expert} left its host tier"))?;
+                directory.copy(group, record, host, ticket);
+                ticket += 1;
+                completed.push((group, record));
+            }
+            copied += completed.len();
+            directory.promoted(completed, progress, &steps);
+        }
+        promoted.promotions.push(copied as u64);
+    }
+    Ok(promoted)
 }

@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use stack::{CountedLaunch, LayerCurve, MissCurve, RoutedRead, Stack};
 pub(crate) use stack::Ranks;
 #[cfg(any(test, feature = "expert-routing"))]
-pub use replay::{Recency, replay};
+pub use replay::{Promoted, Promoting, Recency, replay, replay_promoting};
 #[cfg(any(test, feature = "expert-routing"))]
 use super::exchange;
 
@@ -510,6 +510,7 @@ pub(super) struct Directory {
     copy_hits: Vec<Option<f64>>,
     /// The promotions asked since the load ([`Self::asked`]).
     asked: u64,
+    weighed: (u64, u64),
     /// The load's time: the token clock, and the turnover of each group's
     /// tiers (tier 0 the bank beside a host tier, or the one store; tier 1
     /// the host tier beside a bank), each of its records present
@@ -1112,6 +1113,7 @@ impl Directory {
             observed_p_miss,
             copy_hits: vec![None; layers.len()],
             asked: 0,
+            weighed: (0, 0),
             time,
             write_backs: vec![None; layers.len()],
             backs: HashMap::new(),
@@ -2673,11 +2675,13 @@ impl Directory {
                         .collect::<Vec<_>>();
                     (wanted, false)
                 };
+                self.weighed.0 += wanted.len() as u64;
                 let victim_most = wanted.len().min(budget_left).saturating_add(self.reserve[group]);
                 let victims = self.victims(&reuse, group, &members, victim_most, lending);
                 let priced = self.earning(&reuse, group, wanted, &victims.floor, lending);
                 (victims.released, priced, truncated)
             };
+            self.weighed.1 += priced.earning.len() as u64;
             withheld |= priced.withheld || (truncated && priced.earning.len() <= budget_left);
             let wanted = priced.earning;
             let take = wanted.len().min(budget_left);
@@ -3042,6 +3046,10 @@ impl Directory {
     /// The promotions every group has asked since the load.
     pub fn asked(&self) -> u64 {
         self.asked
+    }
+
+    pub fn weighed(&self) -> (u64, u64) {
+        self.weighed
     }
 
     /// Layer `layer`'s promotions earn their copies at `hits` reads from

@@ -371,6 +371,22 @@ fn a_replay_counts_each_rankings_misses() {
     assert_eq!(held.held, [vec![0, 1]]);
 }
 
+#[test]
+fn a_promoting_replay_lands_a_repeated_miss_only_where_its_copy_pays() {
+    let reads = (0..4)
+        .map(|step| RoutedRead { sequence: step + 1, layer: 0, experts: vec![2], choices: 1 })
+        .collect::<Vec<_>>();
+    for (most, hits, misses, promotions) in [
+        (1, 0., [1, 0, 0, 0], [1, 0, 0, 0]),
+        (1, f64::INFINITY, [1, 1, 1, 1], [0, 0, 0, 0]),
+        (0, 0., [1, 1, 1, 1], [0, 0, 0, 0]),
+    ] {
+        let replayed = replay_promoting(&[2], &[0], 4, &[vec![0, 1]], &reads, Promoting { budget: 4, most, hits }).unwrap();
+        assert_eq!(replayed.misses, misses, "at most {most} promotions of {hits} reads");
+        assert_eq!(replayed.promotions, promotions, "at most {most} promotions of {hits} reads");
+    }
+}
+
 /// A cyclic trace of period 3 over 2 records (20 periods = 60 reads),
 /// from an empty start and from `[0, 1]` held (design §5 #8, §6): LRU
 /// misses every read after the warm start, while `Reuse` measures the

@@ -327,7 +327,9 @@ impl LinkMover {
         if shared.life.ended().is_some() {
             return moved;
         }
+        shared.gated("turns");
         if held || shared.resizing.is_pending() {
+            shared.gated("held");
             moved |= self.cancel_unbegun(core, copier);
             moved |= self.post_backs(core, shared, copier);
             return moved;
@@ -343,6 +345,7 @@ impl LinkMover {
             return true;
         }
         let Some(copy) = line(core, shared) else {
+            shared.gated("unpriced");
             return moved;
         };
         let bytes = record_bytes(core);
@@ -408,6 +411,8 @@ impl LinkMover {
                     }
                 }
             }
+        } else {
+            shared.gated(if pause_promote { "prompt" } else { "deferred" });
         }
 
         // Priority 3: Opportunistic staging from NameLedger + DraftWindow
@@ -854,9 +859,11 @@ impl LinkMover {
             core.directory.backs_queued().len(),
         );
         if budget == 0 && !core.directory.has_surrenders() {
+            shared.gated("full");
             return false;
         }
         if !core.directory.settle_changes() {
+            shared.gated("unchanged");
             return false;
         }
         let directory = &mut core.directory;
@@ -874,6 +881,11 @@ impl LinkMover {
             directory.retire_graces(progress, &core.steps);
         }
         shared.promoted.store(directory.asked(), std::sync::atomic::Ordering::Relaxed);
+        let (wanted, earning) = directory.weighed();
+        for (name, count) in [("wanted", wanted), ("earning", earning)] {
+            let gate = super::PROMOTION_GATES.iter().position(|gate| *gate == name).expect("a promotion gate's name");
+            shared.gates[gate].store(count, std::sync::atomic::Ordering::Relaxed);
+        }
         !asked.promotions.is_empty() || !asked.releases.is_empty() || !asked.surrendered.is_empty()
     }
 }
