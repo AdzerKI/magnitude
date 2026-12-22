@@ -2768,16 +2768,18 @@ impl Directory {
                 self.resettle(layer, expert);
                 asked.promotions.push(promotion);
             }
-            // A want left without a record releases one now, capped to the
-            // remaining copy-engine budget so held experts stay mapped and
-            // serving hits until the copy engine is ready for their
-            // replacements.
+            // A want left without a record releases one, a pass at most the
+            // remaining copy-engine budget of them beside the reserve's
+            // refill. A record drains only once the steps that may read it
+            // end, so the releases still draining cover the wants that asked
+            // for them, never the ones this pass finds without a record.
             let covering = self.bank.covering_when(group, lending);
-            let want_releases = short.min(budget_left);
-            capped |= short > budget_left;
-            let releases = (self.reserve[group] + want_releases).saturating_sub(covering);
-            self.weighed.release_budget += (short - want_releases) as u64;
-            self.weighed.covered += (self.reserve[group] + want_releases - releases) as u64;
+            let lacking = (self.reserve[group] + short).saturating_sub(covering);
+            let refill = self.reserve[group].saturating_sub(covering);
+            let releases = lacking.min(refill + budget_left);
+            capped |= lacking > releases;
+            self.weighed.release_budget += (lacking - releases) as u64;
+            self.weighed.covered += (self.reserve[group] + short - lacking) as u64;
             if releases == 0 {
                 continue;
             }
