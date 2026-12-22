@@ -3574,6 +3574,14 @@ impl Telemetry {
                     if let Some((blocks, read, &seconds)) =
                         blocks.as_ref().and_then(|blocks| Some((blocks, blocks.rows[layer].as_ref()?, blocks.seconds.get(&layer)?)))
                     {
+                        trace_line(|| {
+                            format!(
+                                "{{\"block\":{layer},\"step\":{sequence},\"seconds\":{seconds},\"hits\":{:?},\"misses\":{:?},\"cpu\":{cpu},\"cpu_rows\":{rows},\"path\":{}}}",
+                                read.hits,
+                                read.misses,
+                                path.as_secs_f64()
+                            )
+                        });
                         let (x, seconds) = block_point(&blocks.lines[layer], read, (cpu, rows), seconds);
                         costs.blocks[layer].observe(x, seconds);
                     }
@@ -4546,6 +4554,21 @@ fn compute(group: &mut GroupCost, facts: &mut GroupFacts, served: Point, interva
     }
     let step = layer.compute_of(steps).map(|compute| compute / steps);
     facts.layers[served.layer].compute = step;
+}
+
+pub(super) fn trace_line(line: impl FnOnce() -> String) {
+    static TRACE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let trace = TRACE.get_or_init(|| {
+        let named = std::env::var_os("MAGNITUDE_EXPERT_TRACE").map(std::path::PathBuf::from);
+        let home = || std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join("expert-trace.jsonl")).filter(|path| path.exists());
+        let path = named.or_else(home)?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    });
+    if let Some(trace) = trace {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_micros());
+        let written = format!("{{\"at\":{at},\"line\":{}}}\n", line());
+        let _ = std::io::Write::write_all(&mut *trace.lock().expect("the expert trace"), written.as_bytes());
+    }
 }
 
 /// A sampled block's point of its layer's block line: its hits, link

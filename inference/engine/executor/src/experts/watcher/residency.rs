@@ -1568,6 +1568,16 @@ impl Residency {
         if self.lines.as_ref() == Some(&words) {
             return;
         }
+        super::telemetry::trace_line(|| {
+            let words = words
+                .iter()
+                .map(|words| {
+                    let words = words.iter().map(|(word, value)| format!("\"{word}\":{value}")).collect::<Vec<_>>();
+                    format!("{{{}}}", words.join(","))
+                })
+                .collect::<Vec<_>>();
+            format!("{{\"policy\":[{}]}}", words.join(","))
+        });
         let layers = &self.core.layers;
         self.shared.steps.unbegun(|_| {
             for (index, (layer, words)) in layers.iter().zip(&words).enumerate() {
