@@ -4780,7 +4780,8 @@ struct GroupedForm {
 /// at its default. Metal: the expansion's (`TALL`, `INT8`, `PACK`), then the
 /// down GEMM's (`DOWN_TALL`, `DOWN_INT8`, `DOWN_PACK`), dense's forms: the
 /// staged tiles against the tall default, INT8 and PACK each on the tall
-/// tiles. CUDA and the CPU: INT8, which takes both GEMMs.
+/// tiles. CUDA and the CPU: INT8, which takes both GEMMs, and on CUDA the
+/// shared expert's folds (`K64`) of its products.
 fn grouped_forms(device: &seismic::Device) -> Vec<[GroupedForm; 2]> {
     fn form(params: &[(&'static str, u64)], quantized: bool) -> GroupedForm {
         GroupedForm {
@@ -4800,7 +4801,11 @@ fn grouped_forms(device: &seismic::Device) -> Vec<[GroupedForm; 2]> {
                 forms
             })
             .collect(),
-        seismic::BackendName::Cuda | seismic::BackendName::Cpu => {
+        seismic::BackendName::Cuda => [0, 1, 2, 4]
+            .into_iter()
+            .map(|fold| [form(&[("INT8", 1)], true), form(&[("INT8", 1), ("K64", fold)], true)])
+            .collect(),
+        seismic::BackendName::Cpu => {
             vec![[form(&[("INT8", 1)], true), form(&[("INT8", 1)], true)]]
         }
         seismic::BackendName::Vulkan => Vec::new(),
