@@ -2703,7 +2703,8 @@ impl Directory {
                     (wanted, false)
                 };
                 self.weighed.wanted += wanted.len() as u64;
-                let victim_most = wanted.len().min(budget_left).saturating_add(self.reserve[group]);
+                let past_budget = budget_left.saturating_add(1);
+                let victim_most = wanted.len().min(past_budget).saturating_add(self.reserve[group]);
                 let victims = self.victims(&reuse, group, &members, victim_most, lending);
                 let priced = self.earning(&reuse, group, wanted, &victims.floor, lending);
                 (victims.released, priced, truncated)
@@ -2870,10 +2871,11 @@ impl Directory {
 
     /// Of group `group`'s `wanted`, those whose copy pays within τ_0
     /// (`Self::price_copies`): the most used beyond its layer's price
-    /// first. Usable free records past the reserve displace nothing and
-    /// replace a 0-hit empty slot, so any priced `in_top` want with positive
-    /// expected uses enters immediately without being starved by cold-start
-    /// `τ_0` collapse; once free records past the reserve are exhausted, each
+    /// first. Usable records free or releasing past the reserve
+    /// ([`BankRecords::covering_when`]) displace nothing and replace a 0-hit
+    /// empty slot, so any priced `in_top` want with positive expected uses
+    /// enters immediately without being starved by cold-start `τ_0`
+    /// collapse; once the records past the reserve are exhausted, each
     /// further want is weighed against the unwanted holdings' uses least first
     /// (`floor`, `Self::victims`), all by one measure ([`Self::uses`]), and a
     /// want left with nothing to displace earns nothing. What a copy costs and
@@ -2896,8 +2898,7 @@ impl Directory {
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
         // The records past the reserve displace nothing; a promotion into
         // the reserve is paid for by the release that refills it.
-        let free = self.bank.free(group).filter(|&record| self.bank.usable_when(group, record, lending)).count();
-        let mut free_left = free.saturating_sub(self.reserve[group]);
+        let mut free_left = self.bank.covering_when(group, lending).saturating_sub(self.reserve[group]);
         let count = ranked.len();
         let mut earning = Vec::new();
         let mut floor_iter = floor.iter().copied();
