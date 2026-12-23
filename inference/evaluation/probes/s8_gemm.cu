@@ -51,7 +51,10 @@ __device__ __forceinline__ void quad_transpose(u32 (&w)[4], int q) {
 constexpr int BIAS = 0x4B400000;
 __device__ __forceinline__ float product(int biased) { return __int_as_float(biased) - 12582912.0f; }
 
-constexpr int BM = 128, BN = 256, WM = 2, WN = 4, WARPS = WM * WN, NT = WARPS * 32;
+#ifndef PROBE_ROWS
+#define PROBE_ROWS 256
+#endif
+constexpr int BM = 128, BN = PROBE_ROWS, WM = 2, WN = 4, WARPS = WM * WN, NT = WARPS * 32;
 constexpr int MI = BM / WM / 16, NJ = BN / WN / 16;
 constexpr int ACT = BM * 64 + BM * 8, WGT = BN * 64, SCALE = WARPS * NJ * 16 * 4;
 
@@ -168,7 +171,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     if constexpr (FOLD > 3000) {
-                        const u32* sp = reinterpret_cast<const u32*>(supers + (n / 4 & 1) * 4096 + (wn * 64 + j * 16 + h * 8 + 2 * t) * 16) + kb % 4;
+                        const u32* sp = reinterpret_cast<const u32*>(supers + (n / 4 & 1) * 4096 + (wn * NJ * 16 + j * 16 + h * 8 + 2 * t) * 16) + kb % 4;
                         kraw[j][h] = make_uint2(sp[0], sp[4]);
                     } else kraw[j][h] = *reinterpret_cast<const uint2*>(ks + j * 16 + h * 8 + 2 * t);
                 }
@@ -334,7 +337,7 @@ __global__ void row(const __grid_constant__ RowArgs p) {
     if (tile0 * 16 >= p.N) return;
     auto chunk = [&](int j, int kb) -> const u8* {
         const int tile = tile0 + j;
-        if constexpr (BLOCKS) return p.wc + ((u64) (tile / 16) * kblocks + kb) * (WGT + BN * 4) + tile % 16 * 1024;
+        if constexpr (BLOCKS) return p.wc + ((u64) (tile / (BN / 16)) * kblocks + kb) * (WGT + BN * 4) + tile % (BN / 16) * 1024;
         return p.w + tile_codes(tile, kb, p.stride);
     };
     uint4 next[TILES][2], super[TILES][2];
@@ -349,7 +352,7 @@ __global__ void row(const __grid_constant__ RowArgs p) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int tile = tile0 + j, r = g + 8 * h;
-                if constexpr (BLOCKS) pair[j][h] = reinterpret_cast<const u32*>(from + (16 - tile % 16) * 1024)[tile % 16 * 16 + r];
+                if constexpr (BLOCKS) pair[j][h] = reinterpret_cast<const u32*>(from + (BN / 16 - tile % (BN / 16)) * 1024)[tile % (BN / 16) * 16 + r];
                 else {
                     if (kb % 4 == 0) super[j][h] = *reinterpret_cast<const uint4*>(p.w + tile_factors(tile, p.K, kb / 4, p.stride) + factor_place(r) * 16);
                     pair[j][h] = reinterpret_cast<const u32*>(&super[j][h])[kb % 4];
@@ -524,10 +527,10 @@ int main() {
             for (int r = 0; r < 128; ++r) std::memcpy(block + 8192 + r * 8, &x[(size_t) (band * 128 + r) * (K / 32) + kb * 2], 8);
         }
         std::vector<u8> wc((size_t) N * (K / 64) * 68);
-        for (int c = 0; c < N / 256; ++c) for (int kb = 0; kb < K / 64; ++kb) {
-            u8* block = &wc[((size_t) c * (K / 64) + kb) * 17408]; const u64 at = (u64) kb * 1024;
-            for (int j = 0; j < 16; ++j) std::memcpy(block + j * 1024, &wi[tile_codes((u64) c * 16 + j, kb, stride)], 1024);
-            for (int r = 0; r < 256; ++r) std::memcpy(block + 16384 + r * 4, &k[(size_t) (c * 256 + r) * (K / 32) + kb * 2], 4);
+        for (int c = 0; c < N / BN; ++c) for (int kb = 0; kb < K / 64; ++kb) {
+            u8* block = &wc[((size_t) c * (K / 64) + kb) * (WGT + BN * 4)];
+            for (int j = 0; j < BN / 16; ++j) std::memcpy(block + j * 1024, &wi[tile_codes((u64) c * (BN / 16) + j, kb, stride)], 1024);
+            for (int r = 0; r < BN; ++r) std::memcpy(block + WGT + r * 4, &k[(size_t) (c * BN + r) * (K / 32) + kb * 2], 4);
         }
         Args p{}; void *da, *dw, *o, *dc;
         p.copies = (int) (((size_t) 96 << 20) / wi.size()) + 1;
@@ -554,12 +557,19 @@ int main() {
         run<3, 1007, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 2032, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 2064, 0>(name, p, a, x, w, k, kf, sms);
+#if PROBE_ROWS == 256
         run<3, 1010, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 1010, 1>(name, p, a, x, w, k, kf, sms);
         run<2, 1010, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 4032, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 4032, 1>(name, p, a, x, w, k, kf, sms);
         run<3, 4064, 1>(name, p, a, x, w, k, kf, sms);
+#else
+        run<2, 2032, 0>(name, p, a, x, w, k, kf, sms);
+        run<4, 1005, 0>(name, p, a, x, w, k, kf, sms);
+        run<4, 2032, 0>(name, p, a, x, w, k, kf, sms);
+        run<4, 2064, 0>(name, p, a, x, w, k, kf, sms);
+#endif
         CK(cudaFree(dc)); CK(cudaFree(da)); CK(cudaFree(dw)); CK(cudaFree(o));
     }
     return 0;
