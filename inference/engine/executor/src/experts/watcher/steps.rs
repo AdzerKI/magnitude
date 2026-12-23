@@ -2561,6 +2561,7 @@ impl ExpertStep {
             traffic_held: Default::default(),
             traffic_quiet: Default::default(),
             backing: Default::default(),
+            gates: Default::default(),
             joins: super::Joins::new(),
             life: Life::new(),
             // An executor of no thread and no site layer.
