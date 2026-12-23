@@ -83,7 +83,7 @@ template <class Rows> struct GroupedRows {
     __device__ __forceinline__ const float2 *groups_of(u64 m) const { return rows.groups_of(at(m)); }
     __device__ __forceinline__ bool wide() const { return rows.wide(); }
     __host__ __device__ static constexpr bool entries() { return Rows::entries(); }
-    __host__ __device__ static constexpr bool group64() { return Rows::group64(); }
+    __host__ __device__ static constexpr u32 fold() { return Rows::fold(); }
 };
 template <class Rows>
 __device__ __forceinline__ GroupedRows<Rows> grouped_rows(const Rows &rows, const int *order, u64 order_stride_0,

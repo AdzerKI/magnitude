@@ -92,6 +92,13 @@ template <u32 OFFSET> __device__ __forceinline__ u32 s8_less(u32 bytes) {
 __device__ __forceinline__ u32 s8_times(u32 bytes, u32 factor) {
     return detail::prmt((bytes & 0x00FF00FFu) * factor, ((bytes >> 8) & 0x00FF00FFu) * factor, 0x6240u);
 }
+__device__ __forceinline__ u32 s8_scaled(u32 bytes, int factor) {
+    const u32 biased = bytes ^ 0x80808080u;
+    const u32 bias = (u32)(32896 - 128 * factor) * 0x00010001u;
+    return detail::prmt((biased & 0x00FF00FFu) * (u32)factor + bias,
+                        ((biased >> 8) & 0x00FF00FFu) * (u32)factor + bias, 0x7351u) ^
+           0x80808080u;
+}
 
 namespace detail {
 
