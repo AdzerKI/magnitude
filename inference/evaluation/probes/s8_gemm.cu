@@ -43,6 +43,9 @@ __device__ __forceinline__ void bulk(void* dst, const void* src, u32 bytes, u64*
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src) { asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(su(dst)), "l"(src) : "memory"); }
 __device__ __forceinline__ void cp16(void* dst, const void* src) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory"); }
+__device__ __forceinline__ void cp4_zfill(void* dst, const void* src, u32 bytes) { asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(su(dst)), "l"(src), "r"(bytes) : "memory"); }
+__device__ __forceinline__ void cp8_zfill(void* dst, const void* src, u32 bytes) { asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(su(dst)), "l"(src), "r"(bytes) : "memory"); }
+__device__ __forceinline__ void cp16_zfill(void* dst, const void* src, u32 bytes) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(bytes) : "memory"); }
 __device__ __forceinline__ void quad_transpose(u32 (&w)[4], int q) {
 #pragma unroll
     for (int x = 2; x >= 1; x >>= 1)
@@ -66,8 +69,28 @@ __device__ __forceinline__ float scaled(float x, int biased) { return x * produc
 #ifndef PROBE_ROWS
 #define PROBE_ROWS 128
 #endif
-constexpr int BM = 128, BN = PROBE_ROWS, WM = 2, WN = 4, WARPS = WM * WN, NT = WARPS * 32;
+#ifndef PROBE_WM
+#define PROBE_WM 2
+#endif
+#ifndef PROBE_PITCH
+#define PROBE_PITCH 64
+#endif
+#ifndef PROBE_AREA
+#define PROBE_AREA 0
+#endif
+#ifndef PROBE_WORDS
+#define PROBE_WORDS 0
+#endif
+#ifndef PROBE_CHECKED
+#define PROBE_CHECKED 0
+#endif
+#ifndef PROBE_STAGED_OUT
+#define PROBE_STAGED_OUT 0
+#endif
+constexpr int BM = 128, BN = PROBE_ROWS, WM = PROBE_WM, WN = 8 / WM, WARPS = WM * WN, NT = WARPS * 32, PITCH = PROBE_PITCH;
 constexpr int MI = BM / WM / 16, NJ = BN / WN / 16;
+constexpr bool AREA = PROBE_AREA, WORDS = PROBE_WORDS, CHECKED = PROBE_CHECKED, STAGED_OUT = PROBE_STAGED_OUT;
+static_assert(NJ % 2 == 0 || STAGED_OUT, "a warp of one weight tile publishes through shared memory");
 constexpr int ACT = BM * 64 + BM * 8, WGT = BN * 64, PACK = WGT + BN * 4, SUPERS = NT * 16;
 
 enum Weights { GROUPED, MMA16 };
@@ -75,8 +98,11 @@ enum Acts { BULK, BLOCK, ROWS };
 enum Sync { BARRIERS, GROUPS };
 enum Fold { LOAD = 0, FOLD32 = 32, FOLD64 = 64 };
 
-__host__ __device__ constexpr int stage_bytes(Weights w) { return ACT + (w == MMA16 ? WGT : PACK); }
-constexpr int shared_bytes(int stages, Weights w) { return stages * stage_bytes(w) + (2 * stages + 2) * 8 + (w == MMA16 ? 2 * SUPERS : 0); }
+__host__ __device__ constexpr int act_bytes(Acts a) { return a == ROWS ? BM * PITCH + BM * 8 : ACT; }
+__host__ __device__ constexpr int stage_bytes(Weights w, Acts a) { return act_bytes(a) + (w == MMA16 ? WGT : PACK); }
+constexpr int shared_bytes(int stages, Weights w, Acts a) {
+    return stages * stage_bytes(w, a) + (2 * stages + 2) * 8 + (w == MMA16 ? 2 * SUPERS : 0) + (AREA ? BN * 8 : 0);
+}
 
 __host__ __device__ constexpr u32 factor_place(u32 r) { return 2 * (r % 8) + r / 8; }
 __host__ __device__ constexpr u64 tile_codes(u64 tile, u64 kblock, u64 stride) { return tile * 16 * stride + kblock * 1024; }
@@ -95,7 +121,9 @@ struct Args {
 
 template <int ST, Weights W, Acts A, Sync S, Fold F, int RESIDENTS>
 __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Args p) {
-    constexpr int STAGE = stage_bytes(W);
+    constexpr int STAGE = stage_bytes(W, A), ACTS = act_bytes(A);
+    constexpr bool RECORDS = WORDS && W == MMA16;
+    static_assert(!RECORDS || S == GROUPS, "the records' words land with their stage's copy group");
     constexpr bool COPIES = W == MMA16 || A != BULK, BULKS = W == GROUPED || A == BULK;
     static_assert(S == BARRIERS || !BULKS);
     extern __shared__ __align__(1024) u8 raw[];
@@ -103,6 +131,7 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
     u64* empty = full + ST;
     u64* landed = empty + ST;
     u8* supers = raw + ST * STAGE + (2 * ST + 2) * 8;
+    float* area = reinterpret_cast<float*>(supers + (W == MMA16 ? 2 * SUPERS : 0));
     const int kblocks = p.K / 64;
     if (threadIdx.x == 0) {
 #pragma unroll
@@ -129,25 +158,44 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
         if constexpr (A == ROWS) {
 #pragma unroll
             for (int i = 0; i < BM * 4; i += NT) {
-                const int c = tid + i;
-                cp16(base + c * 16, p.codes + (u64) (band * BM + c / 4) * p.K + kb * 64 + c % 4 * 16);
+                const int c = tid + i, row = band * BM + c / 4;
+                u8* dst = base + c / 4 * PITCH + c % 4 * 16;
+                if constexpr (CHECKED) {
+                    if (row < ((p.M + 15) & ~15)) cp16_zfill(dst, p.codes + (u64) (row < p.M ? row : 0) * p.K + kb * 64 + c % 4 * 16, row < p.M ? 16 : 0);
+                } else cp16(dst, p.codes + (u64) row * p.K + kb * 64 + c % 4 * 16);
             }
-            if (tid < BM) cp8(base + BM * 64 + tid * 8, p.scales + (u64) (band * BM + tid) * (p.K / 32) + kb * 2);
+            if (tid < BM) {
+                const int row = band * BM + tid;
+                if constexpr (CHECKED) {
+                    if (row < ((p.M + 15) & ~15)) cp8_zfill(base + BM * PITCH + tid * 8, p.scales + (u64) (row < p.M ? row : 0) * (p.K / 32) + kb * 2, row < p.M ? 8 : 0);
+                } else cp8(base + BM * PITCH + tid * 8, p.scales + (u64) row * (p.K / 32) + kb * 2);
+            }
         }
         if constexpr (W == MMA16) {
             const u8* from = p.w + tile_codes((u64) column * (BN / 16), kb, p.stride);
 #pragma unroll
             for (int i = 0; i < WGT / 16; i += NT) {
                 const int c = tid + i;
-                cp16(base + ACT + c * 16, from + (u64) (c / 64) * 16 * p.stride + c % 64 * 16);
+                if constexpr (CHECKED) {
+                    const bool valid = column * (BN / 16) + c / 64 < (p.N + 15) / 16;
+                    cp16_zfill(base + ACTS + c * 16, (valid ? from + (u64) (c / 64) * 16 * p.stride : p.w) + c % 64 * 16, valid ? 16 : 0);
+                } else cp16(base + ACTS + c * 16, from + (u64) (c / 64) * 16 * p.stride + c % 64 * 16);
             }
         }
+        if constexpr (RECORDS)
+            if (kb % 4 == 0)
+#pragma unroll
+                for (int i = 0; i < BN * 4; i += NT) {
+                    const int c = tid + i, row = c / 4, tile_of = column * (BN / 16) + row / 16;
+                    const bool valid = !CHECKED || tile_of < (p.N + 15) / 16;
+                    cp4_zfill(supers + (n / 4 & 1) * SUPERS + c * 4, p.w + tile_factors(valid ? tile_of : 0, p.K, kb / 4, p.stride) + factor_place(row % 16) * 16 + c % 4 * 4, valid ? 4 : 0);
+                }
         if constexpr (COPIES && S == BARRIERS) mb_copied(full + st);
         if constexpr (BULKS)
             if (tid == 0) {
                 mb_expect(full + st, (A == BULK ? ACT : 0) + (W == GROUPED ? PACK : 0));
                 if constexpr (A == BULK) bulk(base, act, ACT, full + st);
-                if constexpr (W == GROUPED) bulk(base + ACT, p.wc + ((u64) column * kblocks + kb) * PACK, PACK, full + st);
+                if constexpr (W == GROUPED) bulk(base + ACTS, p.wc + ((u64) column * kblocks + kb) * PACK, PACK, full + st);
             }
     };
     if (COPIES || tid == 0)
@@ -166,7 +214,8 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
             mb_copied(landed + (sb & 1));
             ++sb;
         };
-        if constexpr (W == MMA16) if (n == 0) load_supers(tile, 0);
+        if constexpr (W == MMA16 && !RECORDS) if (n == 0) load_supers(tile, 0);
+        const int live = CHECKED ? (min(p.M - (band * BM + wm * MI * 16), MI * 16) + 15) / 16 : MI;
         float acc[MI][NJ][2][4] = {};
         for (int kb = 0; kb < kblocks; ++kb, ++n) {
             const int st = n % ST;
@@ -180,13 +229,22 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                 mb_wait(full + st, (n / ST) & 1u);
                 __syncwarp();
             }
-            if constexpr (W == MMA16) if (kb % 4 == 0) { const int b = n / 4; mb_wait(landed + (b & 1), (b >> 1) & 1u); }
+            if constexpr (W == MMA16 && !RECORDS) if (kb % 4 == 0) { const int b = n / 4; mb_wait(landed + (b & 1), (b >> 1) & 1u); }
             auto activations = [&](int mi, int half) -> uint4 {
-                if constexpr (A == ROWS) return ldmatrix(base + ((wm * MI + mi) * 16 + lane % 16) * 64 + half * 32 + lane / 16 * 16);
+                if constexpr (A == ROWS) return ldmatrix(base + ((wm * MI + mi) * 16 + lane % 16) * PITCH + half * 32 + lane / 16 * 16);
                 else return *reinterpret_cast<const uint4*>(base + (wm * MI + mi) * 1024 + lane * 32 + half * 16);
             };
-            const float2* xs = reinterpret_cast<const float2*>(base + BM * 64) + wm * MI * 16;
-            const u8* ws = base + ACT + wn * NJ * 1024;
+            const float2* xs = reinterpret_cast<const float2*>(base + ACTS - BM * 8) + wm * MI * 16;
+            const u8* ws = base + ACTS + wn * NJ * 1024;
+            if constexpr (AREA) {
+#pragma unroll
+                for (int item = 0; item < NJ * 32; item += 32) {
+                    const int at = item + lane, r = wn * NJ * 16 + at / 2;
+                    const u8* record = W == MMA16 ? supers + (n / 4 & 1) * SUPERS + r * 16 + kb % 4 * 4 : base + ACTS + WGT + r * 4;
+                    area[wn * NJ * 32 + at] = f16f(reinterpret_cast<const unsigned short*>(record)[at % 2]);
+                }
+                __syncwarp();
+            }
             uint2 kraw[NJ][2];
 #pragma unroll
             for (int j = 0; j < NJ; ++j)
@@ -196,8 +254,13 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                     if constexpr (W == MMA16) {
                         const u32* sp = reinterpret_cast<const u32*>(supers + (n / 4 & 1) * SUPERS + r * 16) + kb % 4;
                         kraw[j][h] = make_uint2(sp[0], sp[4]);
-                    } else kraw[j][h] = *reinterpret_cast<const uint2*>(base + ACT + WGT + r * 4);
+                    } else kraw[j][h] = *reinterpret_cast<const uint2*>(base + ACTS + WGT + r * 4);
                 }
+            auto factor = [&](int j, int h, int c, int half) -> float {
+                if constexpr (AREA) return area[(wn * NJ * 16 + j * 16 + h * 8 + 2 * t + c) * 2 + half];
+                const u32 pair = c ? kraw[j][h].y : kraw[j][h].x;
+                return f16f((unsigned short) (half ? pair >> 16 : pair));
+            };
             auto codes = [&](u32 (&r)[4], int j, int half) {
                 const uint4 q = *reinterpret_cast<const uint4*>(ws + j * 1024 + lane * 32 + half * 16);
                 r[0] = prmt(q.x, q.y, 0x6240u); r[1] = prmt(q.x, q.y, 0x7351u);
@@ -212,13 +275,11 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                     for (int j = 0; j < NJ; ++j) {
                         codes(r[j], j, half);
 #pragma unroll
-                        for (int h = 0; h < 2; ++h) {
-                            k[j][h][0] = f16f((unsigned short) (half ? kraw[j][h].x >> 16 : kraw[j][h].x));
-                            k[j][h][1] = f16f((unsigned short) (half ? kraw[j][h].y >> 16 : kraw[j][h].y));
-                        }
+                        for (int h = 0; h < 2; ++h) { k[j][h][0] = factor(j, h, 0, half); k[j][h][1] = factor(j, h, 1, half); }
                     }
 #pragma unroll
                     for (int mi = 0; mi < MI; ++mi) {
+                        if (CHECKED && mi > 0 && mi >= live) continue;
                         const uint4 a = activations(mi, half);
                         const float x[2] = {reinterpret_cast<const float*>(xs + mi * 16 + g)[half], reinterpret_cast<const float*>(xs + mi * 16 + g + 8)[half]};
                         int c[NJ][2][4];
@@ -244,7 +305,7 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                     codes(r[j][0], j, 0);
                     codes(r[j][1], j, 1);
 #pragma unroll
-                    for (int h = 0; h < 2; ++h) { k[j][h][0] = f16f((unsigned short) kraw[j][h].x); k[j][h][1] = f16f((unsigned short) kraw[j][h].y); }
+                    for (int h = 0; h < 2; ++h) { k[j][h][0] = factor(j, h, 0, 0); k[j][h][1] = factor(j, h, 1, 0); }
                 }
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
@@ -274,11 +335,38 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                 if (lane == 0) mb_arrive(empty + st);
                 if (COPIES || tid == 0) issue(n + ST);
             }
-            if constexpr (W == MMA16)
+            if constexpr (W == MMA16 && !RECORDS)
                 if (kb % 4 == 3) {
                     if (kb + 1 < kblocks) load_supers(tile, kb / 4 + 1);
                     else load_supers(tile + gridDim.x, 0);
                 }
+        }
+        if constexpr (STAGED_OUT) {
+            asm volatile("cp.async.wait_all;" ::: "memory");
+            __syncthreads();
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int m = (wm * MI + mi) * 16 + h * 8 + g;
+#pragma unroll
+                    for (int j = 0; j < NJ; ++j)
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            const __nv_bfloat162 b = __floats2bfloat162_rn(acc[mi][j][i][2 * h], acc[mi][j][i][2 * h + 1]);
+                            const int chunk = (wn * NJ + j) * 2 + i;
+                            *reinterpret_cast<u32*>(raw + m * BN * 2 + (chunk ^ (m & 7)) * 16 + t * 4) = *reinterpret_cast<const u32*>(&b);
+                        }
+                }
+            __syncthreads();
+            constexpr int CHUNKS = BN / 8;
+#pragma unroll 1
+            for (int at = tid; at < BM * CHUNKS; at += NT) {
+                const int m = at / CHUNKS, chunk = at % CHUNKS;
+                if (band * BM + m < p.M && column * BN + chunk * 8 < p.N)
+                    *reinterpret_cast<uint4*>(p.out + (u64) (band * BM + m) * p.N + column * BN + chunk * 8) = *reinterpret_cast<const uint4*>(raw + m * BN * 2 + (chunk ^ (m & 7)) * 16);
+            }
+            return;
         }
 #pragma unroll
         for (int mi = 0; mi < MI; ++mi)
@@ -286,7 +374,7 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
             for (int h = 0; h < 2; ++h) {
                 const int m = band * BM + (wm * MI + mi) * 16 + h * 8 + g;
 #pragma unroll
-                for (int j = 0; j < NJ; j += 2) {
+                for (int j = 0; j + 1 < NJ; j += 2) {
                     u32 v[4];
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
@@ -419,7 +507,7 @@ template <int ST, Weights W, Acts A, Sync S, Fold F, int RESIDENTS> void run(con
     static const char* const syncs[] = {"barriers", "copy groups"};
     const Args& p = at.args;
     const auto kernel = gemm<ST, W, A, S, F, RESIDENTS>;
-    const int smem = shared_bytes(ST, W), blocks = grid == TILED ? p.tiles : std::min(p.tiles, at.sms * RESIDENTS);
+    const int smem = shared_bytes(ST, W, A), blocks = grid == TILED ? p.tiles : std::min(p.tiles, at.sms * RESIDENTS);
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     cudaFuncAttributes built; CK(cudaFuncGetAttributes(&built, kernel));
     const Times best = timed([&](int copy) {
@@ -531,6 +619,12 @@ int main() {
         const int copies = (int) (((size_t) 96 << 20) / wi.size()) + 1, bands = (M + BM - 1) / BM, columns = (N + BN - 1) / BN;
         p = {uploaded(ai), (const u8*) uploaded(a), uploaded(x), uploaded(wc, copies), uploaded(wi, copies), stride, uploaded(std::vector<unsigned short>((size_t) M * N)), M, K, N, bands, columns, bands * columns, copies};
         const RowArgs r{p.codes, p.scales, p.w, p.wc, stride, p.out, K, N};
+#ifdef PROBE_ENGINE
+        for (int pass = 0; pass < 3; ++pass) {
+            run<2, MMA16, ROWS, GROUPS, FOLD32, 2>(at, TILED);
+            run<2, MMA16, ROWS, GROUPS, FOLD32, 1>(at, TILED);
+        }
+#else
         for (int pass = 0; pass < 2; ++pass) {
             run_row<8, 1, MMA16>(at, r); run_row<8, 1, GROUPED>(at, r);
             run_row<4, 2, MMA16>(at, r); run_row<4, 2, GROUPED>(at, r);
@@ -557,6 +651,7 @@ int main() {
         run<2, MMA16, ROWS, GROUPS, LOAD, 2>(at, RESIDENT);
         run<2, MMA16, BULK, BARRIERS, LOAD, 2>(at, RESIDENT);
         run<2, GROUPED, BULK, BARRIERS, LOAD, 2>(at, RESIDENT);
+#endif
         for (const void* held : std::initializer_list<const void*>{p.act, p.codes, p.scales, p.wc, p.w, p.out}) CK(cudaFree(const_cast<void*>(held)));
     }
     return 0;
