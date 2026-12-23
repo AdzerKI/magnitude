@@ -146,7 +146,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
         for (int s = 0; s < ST - 1; ++s) load_scales(s, (n + s) % ST);
         const int slot = tid % 16, super_row = tid / 16 * 16 + slot / 2 + 8 * (slot % 2);
         auto load_supers = [&](int super) {
-            if (super * 4 < kblocks)
+            if (super * 4 < kblocks && tid < BN)
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + super_row * 16)), "l"(p.w + tile_factors((u64) column * (BN / 16) + tid / 16, p.K, super, p.stride) + slot * 16) : "memory");
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(landed + (sb & 1))) : "memory");
             ++sb;
@@ -275,7 +275,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
                     if (kb + 1 < kblocks) load_supers(kb / 4 + 1);
                     else {
                         const int next = tile + gridDim.x;
-                        if (next < p.tiles) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + super_row * 16)), "l"(p.w + tile_factors((u64) (next / p.bands) * (BN / 16) + tid / 16, p.K, 0, p.stride) + slot * 16) : "memory");
+                        if (next < p.tiles && tid < BN) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + super_row * 16)), "l"(p.w + tile_factors((u64) (next / p.bands) * (BN / 16) + tid / 16, p.K, 0, p.stride) + slot * 16) : "memory");
                         asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(landed + (sb & 1))) : "memory");
                         ++sb;
                     }
@@ -565,6 +565,10 @@ int main() {
         run<3, 4032, 1>(name, p, a, x, w, k, kf, sms);
         run<3, 4064, 1>(name, p, a, x, w, k, kf, sms);
 #else
+        run<2, 4032, 0>(name, p, a, x, w, k, kf, sms);
+        run<3, 4032, 0>(name, p, a, x, w, k, kf, sms);
+        run<4, 4032, 0>(name, p, a, x, w, k, kf, sms);
+        run<4, 4064, 0>(name, p, a, x, w, k, kf, sms);
         run<2, 2032, 0>(name, p, a, x, w, k, kf, sms);
         run<4, 1005, 0>(name, p, a, x, w, k, kf, sms);
         run<4, 2032, 0>(name, p, a, x, w, k, kf, sms);
