@@ -28,8 +28,8 @@ using activation::Act;
 // and up weights, the down GEMM's of the down weight.
 #define EXPAND_ENTRIES (projection::gemm_s8_entries<GROUPED_S8, packets::W1, packets::W2>())
 #define DOWN_ENTRIES (projection::gemm_s8_entries<GROUPED_S8, packets::W0>())
-#define EXPAND_K64 ((K64 != 0u) && projection::s8_group64<GROUPED_S8, packets::W1, packets::W2>())
-#define DOWN_K64 ((K64 != 0u) && projection::s8_group64<GROUPED_S8, packets::W0>())
+#define EXPAND_FOLD (projection::s8_fold<GROUPED_S8, K64, packets::W1, packets::W2>())
+#define DOWN_FOLD (projection::s8_fold<GROUPED_S8, (K64 < 2u ? K64 : 2u), packets::W0>())
 
 // Exact unsigned 32-bit divmod by a runtime-invariant divisor >= 1:
 // shift/mask for powers of two (`magic == 0`), Granlund-Montgomery `__umulhi`
@@ -232,7 +232,7 @@ __global__ void routed_combine_stage(SEISMIC_KERNEL_PARAMS) {
     using Operands = typename projection::GemmOperands<OPERAND>::type;
     const projection::Plain<Act, projection::AllRows> source{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
     if constexpr (GROUPED_S8)
-        projection::stage_row_s8<EXPAND_ENTRIES, EXPAND_K64>(
+        projection::stage_row_s8<EXPAND_ENTRIES, EXPAND_FOLD>(
             source, blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
                                  reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
     else
@@ -254,7 +254,7 @@ __global__ void routed_combine_expand(SEISMIC_KERNEL_PARAMS) {
         const projection::PartialStore<2> epi{
             reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPAND_PARTIALS)), SEISMIC_DIM_M,
             SEISMIC_DIM_S, 0, blockIdx.z};
-        projection::gemm_run<Shape, S8, EXPAND_ENTRIES, Operands, EXPAND_K64>(
+        projection::gemm_run<Shape, S8, EXPAND_ENTRIES, Operands, EXPAND_FOLD>(
             reinterpret_cast<projection::u8 *>(dynamic_shared),
             STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
             STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS),
@@ -263,10 +263,10 @@ __global__ void routed_combine_expand(SEISMIC_KERNEL_PARAMS) {
             KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP)), epi, blockIdx.z, SPLIT);
     } else if constexpr (S8) {
         const projection::Glu<Act, Act> inner{element::out_over_scratch<Act>(nullptr), SEISMIC_DIM_S, 0};
-        const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_K64, decltype(inner)> epi{
+        const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_FOLD, decltype(inner)> epi{
             inner, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
             reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)), 0ull, SEISMIC_DIM_S};
-        projection::gemm_run<Shape, true, EXPAND_ENTRIES, Operands, EXPAND_K64>(
+        projection::gemm_run<Shape, true, EXPAND_ENTRIES, Operands, EXPAND_FOLD>(
             reinterpret_cast<projection::u8 *>(dynamic_shared), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
             SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H,
             blockIdx.x, SEISMIC_DIM_S, KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE)),
@@ -307,7 +307,7 @@ __global__ void routed_combine_quantize(SEISMIC_KERNEL_PARAMS) {
     const projection::u64 row = (projection::u64)blockIdx.x * 8u + (threadIdx.x >> 5);
     if (row >= SEISMIC_DIM_M)
         return;
-    projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_K64>(
+    projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_FOLD>(
         projection::Plain<Act, projection::AllRows>{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT), SEISMIC_DIM_S,
                                                     projection::AllRows{}},
         (projection::u32)row, SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
@@ -332,7 +332,7 @@ __global__ void routed_combine_down(SEISMIC_KERNEL_PARAMS) {
                          reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCORES)), SEISMIC_SCORES_STRIDE_0,
                          reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENT)),
                          reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)), SEISMIC_INJECT_STRIDE_0};
-    projection::gemm_run<Shape, S8, DOWN_ENTRIES, Operands, DOWN_K64>(reinterpret_cast<projection::u8 *>(dynamic_shared),
+    projection::gemm_run<Shape, S8, DOWN_ENTRIES, Operands, DOWN_FOLD>(reinterpret_cast<projection::u8 *>(dynamic_shared),
                              S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES) : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT),
                              SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS),
                              (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_S, blockIdx.x, SEISMIC_DIM_H,

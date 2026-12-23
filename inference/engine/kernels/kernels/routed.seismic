@@ -585,7 +585,7 @@ projection routed for cuda:
         # GB10). Keep `INT8 == 1` admitted in the search space and keep SM86/89
         # (`device.fp4_mma == 0`) defaults unchanged.
         arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1) and (device.fp4_mma == 0 or STACKED == 0 or any(W, form(W, GEMM_FOLD) == 1 or axis(W, COEFF) != 1 or axis(W, COEFF_BIAS) != 0 or axis(W, COEFF_GROUP) > 16 or row_bytes(W, codes, 64) > 32))) reference 0 for grouped,
-        arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
+        arithmetic K64 in [0, 1, 2, 4] default greatest where K64 == 0 or (K64 == 1 and INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
         arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (OPERAND == 1 and NVFP4_DOWN_ACTIVE == 1) for grouped,
         BM in [64, 128, 32] default greatest where (STACKED == 1 and (BM == 32 or BM == 64 or (BM == 128 and MXFP8_EXPAND == 1 and device.units > 64 and EXPAND_SHARED_128 <= device.shared_bytes_per_group))) or (STACKED == 0 and ((BM == 32 and ceil_div(WIDTH, 128) * 8 < device.units) or (BM == 64 and ceil_div(WIDTH, 128) * 8 >= device.units))) for grouped,
         DOWN_BM in [64, 128, 32] default greatest where DOWN_BM == BM or (STACKED == 1 and BM == 64 and DOWN_BM == 128 and NVFP4_DOWN_ACTIVE == 1 and DOWN_SHARED_128 + 1024 <= HALF_SM_SHARED) for grouped,
@@ -598,7 +598,7 @@ projection routed for cuda:
     where DOWN_SHARED <= device.shared_bytes_per_group for grouped
     where (OPERAND == 0 or INT8 == 0) for grouped
     where (INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1))) for grouped
-    where (K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))))) for grouped
+    where (K64 == 0 or (INT8 == 1 and ((K64 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) or (STACKED == 0 and each(W, WIDTH % (64 * K64) == 0 and axis(W, COEFF_GROUP) == 32 and axis(W, COEFF_BIAS) == 0))))) for grouped
     scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or SHARED_ROW_FITS_ALWAYS == 0 or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
     each W:
         scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_FITS_ALWAYS == 0) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed

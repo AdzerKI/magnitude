@@ -3189,7 +3189,7 @@ struct CoalescedRowEpi<Epi, decltype(void(sizeof(typename Epi::CoalescedStageEle
 // bit-identical to `expand -> product -> stage_row_s8_warp` with zero
 // intermediate BF16 global memory traffic and no separate quantize launch.
 template <class E, bool ENTRIES, u32 FOLD, class InnerEpi> struct FusedS8Epi {
-    static_assert(FOLD <= 1, "a 128-column row's groups share a scale within a k-block");
+    static_assert(FOLD <= 2, "a block writes 128 columns of a row");
     using CoalescedStageElement = E;
     InnerEpi inner;
     u8 *codes;
@@ -3226,8 +3226,7 @@ template <class E, bool ENTRIES, u32 FOLD, class InnerEpi> struct FusedS8Epi {
                         maximum = packets::peak_with(maximum, src.at(j));
                 }
             }
-            if constexpr (FOLD)
-                maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+            maximum = s8_fold_peak<FOLD>(maximum);
             const float d = packets::int8_scale_of(maximum);
             // Pass 2: quantize and store 16 bytes (1 uint4) at a time directly from SMEM.
             int total = 0;
@@ -5413,6 +5412,11 @@ template <class W> __host__ __device__ constexpr bool s8_weight_group64() {
 }
 template <bool S8, class... Ws> __host__ __device__ constexpr bool s8_group64() {
     return S8 && (s8_weight_group64<Ws>() && ...);
+}
+template <bool S8, u32 FOLD, class... Ws> __host__ __device__ constexpr u32 s8_fold() {
+    if (FOLD == 0 || s8_group64<S8, Ws...>())
+        return S8 && FOLD != 0 ? 1 : 0;
+    return S8 && (s8_rescaled<Ws>() && ...) ? FOLD : 0;
 }
 
 // One 64-code k-block of a group-64 INT8 weight tile `j_tile` (single or
