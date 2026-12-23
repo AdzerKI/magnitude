@@ -55,6 +55,10 @@ constexpr int BM = 128, BN = 256, WM = 2, WN = 4, WARPS = WM * WN, NT = WARPS * 
 constexpr int MI = BM / WM / 16, NJ = BN / WN / 16;
 constexpr int ACT = BM * 64 + BM * 8, WGT = BN * 64, SCALE = WARPS * NJ * 16 * 4;
 
+__host__ __device__ constexpr u32 factor_place(u32 r) { return 2 * (r % 8) + r / 8; }
+__host__ __device__ constexpr u64 tile_codes(u64 tile, u64 kblock, u64 stride) { return tile * 16 * stride + kblock * 1024; }
+__host__ __device__ constexpr u64 tile_factors(u64 tile, u64 K, u64 super, u64 stride) { return tile * 16 * stride + 16 * K + super * 256; }
+
 struct Args {
     const u8* act;       // [M / 128][K / 64][ACT]
     const u8* wc;
@@ -91,8 +95,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
         u8* base = raw + st * STAGE;
         if (n >= ST) mb_wait(empty + st, 1u ^ ((n / ST) & 1u));
         if constexpr (COPIES) {
-            const u64 at = (u64) kb * 1024;
-            const u8* from = p.w + ((u64) column * BN + at / p.K) * p.stride + at % p.K;
+            const u8* from = p.w + tile_codes((u64) column * (BN / 16), kb, p.stride);
 #pragma unroll
             for (int i = 0; i < WGT / 16 / NT; ++i) {
                 const int c = threadIdx.x + i * NT;
@@ -106,15 +109,13 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
             const u32 l = threadIdx.x;
             if (l == 16) { mb_expect(full + st, ACT + WGT); }
             __syncwarp();
-            const u64 at = (u64) kb * 1024;
-            if (l < 16) bulk(base + ACT + l * 1024, p.w + ((u64) column * BN + l * 16 + at / p.K) * p.stride + at % p.K, 1024, full + st);
+            if (l < 16) bulk(base + ACT + l * 1024, p.w + tile_codes((u64) column * (BN / 16) + l, kb, p.stride), 1024, full + st);
             if (l == 16) bulk(base, p.act + ((u64) band * kblocks + kb) * ACT, ACT, full + st);
             return;
         }
         mb_expect(full + st, ACT + WGT + (FOLD > 2000 && FOLD < 3000 ? BN * 4 : 0));
         bulk(base, p.act + ((u64) band * kblocks + kb) * ACT, ACT, full + st);
-        const u64 at = (u64) kb * 1024;
-        const u8* from = p.w + (at / p.K) * p.stride + at % p.K + (u64) column * BN * p.stride;
+        const u8* from = p.w + tile_codes((u64) column * (BN / 16), kb, p.stride);
         if (FOLD > 2000 && FOLD < 3000) bulk(base + ACT, p.wc + ((u64) column * kblocks + kb) * (WGT + BN * 4), WGT + BN * 4, full + st);
         else if (FOLD == 1008) for (int t = 0; t < BN / 16; ++t) bulk(base + ACT + t * 1024, p.w + ((u64) column * kblocks + kb) * WGT + t * 1024, 1024, full + st);
         else if (FOLD == 1005 || FOLD == 1007) bulk(base + ACT, p.w + ((u64) column * kblocks + kb) * WGT, WGT, full + st);
@@ -128,22 +129,22 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
     for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {
         const int column = tile / p.bands, band = tile % p.bands;
         const int row0 = column * BN + wn * NJ * 16;
-        const u8* scales = p.w + (u64) row0 * p.stride + p.K;
         // this warp's NJ * 16 rows' scale pairs of a k-block, two copies a lane
         auto load_scales = [&](int kb, int slot) {
             u8* dst = raw + slot * STAGE + ACT + WGT + warp * (NJ * 16 * 4);
 #pragma unroll
             for (int i = 0; i < NJ * 16 / 32; ++i) {
                 const int r = lane + 32 * i;
-                if (FOLD < 1004 && kb < kblocks) cp4(dst + r * 4, scales + (u64) r * p.stride + kb * 4);
+                if (FOLD < 1004 && kb < kblocks) cp4(dst + r * 4, p.w + tile_factors((row0 + r) / 16, p.K, kb / 4, p.stride) + factor_place((row0 + r) % 16) * 16 + kb % 4 * 4);
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
         };
 #pragma unroll
         for (int s = 0; s < ST - 1; ++s) load_scales(s, (n + s) % ST);
+        const int slot = tid % 16, super_row = tid / 16 * 16 + slot / 2 + 8 * (slot % 2);
         auto load_supers = [&](int super) {
             if (super * 4 < kblocks)
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + tid * 16)), "l"(p.w + ((u64) column * BN + tid) * p.stride + p.K + super * 16) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + super_row * 16)), "l"(p.w + tile_factors((u64) column * (BN / 16) + tid / 16, p.K, super, p.stride) + slot * 16) : "memory");
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(landed + (sb & 1))) : "memory");
             ++sb;
         };
@@ -271,7 +272,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
                     if (kb + 1 < kblocks) load_supers(kb / 4 + 1);
                     else {
                         const int next = tile + gridDim.x;
-                        if (next < p.tiles) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + tid * 16)), "l"(p.w + ((u64) (next / p.bands) * BN + tid) * p.stride + p.K) : "memory");
+                        if (next < p.tiles) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(supers + (sb & 1) * 4096 + super_row * 16)), "l"(p.w + tile_factors((u64) (next / p.bands) * (BN / 16) + tid / 16, p.K, 0, p.stride) + slot * 16) : "memory");
                         asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(landed + (sb & 1))) : "memory");
                         ++sb;
                     }
@@ -334,8 +335,7 @@ __global__ void row(const __grid_constant__ RowArgs p) {
     auto chunk = [&](int j, int kb) -> const u8* {
         const int tile = tile0 + j;
         if constexpr (BLOCKS) return p.wc + ((u64) (tile / 16) * kblocks + kb) * (WGT + BN * 4) + tile % 16 * 1024;
-        const u64 at = (u64) kb * 1024;
-        return p.w + ((u64) tile * 16 + at / p.K) * p.stride + at % p.K;
+        return p.w + tile_codes(tile, kb, p.stride);
     };
     uint4 next[TILES][2], super[TILES][2];
     u32 pair[TILES][2];
@@ -351,7 +351,7 @@ __global__ void row(const __grid_constant__ RowArgs p) {
                 const int tile = tile0 + j, r = g + 8 * h;
                 if constexpr (BLOCKS) pair[j][h] = reinterpret_cast<const u32*>(from + (16 - tile % 16) * 1024)[tile % 16 * 16 + r];
                 else {
-                    if (kb % 4 == 0) super[j][h] = *reinterpret_cast<const uint4*>(p.w + ((u64) tile * 16 + r) * p.stride + p.K + kb * 4);
+                    if (kb % 4 == 0) super[j][h] = *reinterpret_cast<const uint4*>(p.w + tile_factors(tile, p.K, kb / 4, p.stride) + factor_place(r) * 16);
                     pair[j][h] = reinterpret_cast<const u32*>(&super[j][h])[kb % 4];
                 }
             }
@@ -503,7 +503,7 @@ int main() {
         std::vector<u8> wi((size_t) N * stride), ai((size_t) M / 128 * (K / 64) * ACT);
         for (int row = 0; row < N; row += 16)
             for (int kb = 0; kb < K / 64; ++kb) {
-                const u64 at = (u64) kb * 1024; u8* chunk = &wi[(row + at / K) * stride + at % K];
+                u8* chunk = &wi[tile_codes(row / 16, kb, stride)];
                 for (int l = 0; l < 32; ++l) for (int s = 0; s < 4; ++s) {
                     const int g = l / 4, t = l % 4; u8* d = chunk + l * 32 + s * 8;
                     // virtual k of the four codes of rows g and g + 8: half s / 2, k 4t + 16 (s % 2) ..
@@ -512,7 +512,9 @@ int main() {
                     d[0] = rg[0]; d[4] = rg[1]; d[2] = rg[2]; d[6] = rg[3]; d[1] = rh[0]; d[5] = rh[1]; d[3] = rh[2]; d[7] = rh[3];
                 }
             }
-        for (int row = 0; row < N; ++row) std::memcpy(&wi[row * stride + K], &k[(size_t) row * (K / 32)], K / 16);
+        for (int row = 0; row < N; ++row)
+            for (int super = 0; super < K / 256; ++super)
+                std::memcpy(&wi[tile_factors(row / 16, K, super, stride) + factor_place(row % 16) * 16], &k[(size_t) row * (K / 32) + super * 8], 16);
         for (int band = 0; band < M / 128; ++band) for (int kb = 0; kb < K / 64; ++kb) {
             u8* block = &ai[((size_t) band * (K / 64) + kb) * ACT];
             for (int mt = 0; mt < 8; ++mt) for (int l = 0; l < 32; ++l) for (int h = 0; h < 2; ++h) {
@@ -524,7 +526,7 @@ int main() {
         std::vector<u8> wc((size_t) N * (K / 64) * 68);
         for (int c = 0; c < N / 256; ++c) for (int kb = 0; kb < K / 64; ++kb) {
             u8* block = &wc[((size_t) c * (K / 64) + kb) * 17408]; const u64 at = (u64) kb * 1024;
-            for (int j = 0; j < 16; ++j) std::memcpy(block + j * 1024, &wi[((size_t) c * 256 + j * 16 + at / K) * stride + at % K], 1024);
+            for (int j = 0; j < 16; ++j) std::memcpy(block + j * 1024, &wi[tile_codes((u64) c * 16 + j, kb, stride)], 1024);
             for (int r = 0; r < 256; ++r) std::memcpy(block + 16384 + r * 4, &k[(size_t) (c * 256 + r) * (K / 32) + kb * 2], 4);
         }
         Args p{}; void *da, *dw, *o, *dc;
