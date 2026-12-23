@@ -938,11 +938,13 @@ fn promotions_and_releases_are_capped_by_copy_engine_budget() {
     assert_eq!(third.releases.len(), 2, "only budget victims released, not all 4");
     let still_held = (0..4).filter(|&expert| directory.held(0, expert).is_some()).count();
     assert_eq!(still_held, 2, "remaining 2 held experts stay mapped and serving hits");
-    // While those 2 releases are still covering, another call with budget = 2
-    // releases 0 additional victims.
+    // Those 2 releases drain behind the steps that may read them and cover
+    // the 2 wants they were made for: the next budget window of 2 releases
+    // for the 2 wants left without a record, and no window after it.
     let fourth = steps().unbegun(|at| directory.promotions(at, 2));
-    assert!(fourth.releases.is_empty(), "covering releases satisfy want_releases; no extra eviction");
-    assert_eq!((0..4).filter(|&expert| directory.held(0, expert).is_some()).count(), 2);
+    assert_eq!(fourth.releases.len(), 2, "each budget window releases for the wants no release covers");
+    let fifth = steps().unbegun(|at| directory.promotions(at, 2));
+    assert!(fifth.releases.is_empty(), "covering releases satisfy every want; no extra eviction");
 }
 
 /// The directory ranks its victims by their expected uses, recency the

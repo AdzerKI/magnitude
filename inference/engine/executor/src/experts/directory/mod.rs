@@ -1383,10 +1383,6 @@ impl Directory {
         }
     }
 
-    fn reserve_decode(&mut self, group: usize) {
-        self.reserve(group, self.decode_budget[group].demand_floor);
-    }
-
     /// Whether `group`'s current backed bank record count is large enough to
     /// hold every expert of all its member stacks (`present >= total_experts`).
     /// When true, `free >= unheld` holds by pigeonhole principle so no static
