@@ -1,6 +1,3 @@
-// Проба подвоза и свёртки INT8 GEMM 128 x 256: nvcc -O3 -std=c++20 -arch=sm_120a -o i8proto s8_gemm.cu, запуск на карте srv001.
-// FOLD: 1005 - только загрузка куском 16 КиБ, 1008/1009 - шестнадцатью кусками по 1 КиБ, 1010 - cp.async всеми потоками,
-// 1007 - int32 без свёртки, 2032/2064 - свёртка 32/64 с весами одним куском, 3xxx - нынешняя раскладка кусками, 4xxx - cp.async.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -60,11 +57,11 @@ constexpr int ACT = BM * 64 + BM * 8, WGT = BN * 64, SCALE = WARPS * NJ * 16 * 4
 
 struct Args {
     const u8* act;       // [M / 128][K / 64][ACT]
-    const u8* wc;        // [N / 256][K / 64][WGT + 1024]: фрагменты, затем пары масштабов строк
+    const u8* wc;
     const u8* w;         // rows of `stride`: codes K, then f16 scales K / 32
     u64 stride;
     unsigned short* out; // [M][N]
-    int M, K, N, bands, columns, tiles;
+    int M, K, N, bands, columns, tiles, copies;
 };
 
 // FOLD: 32 or 64 codes an FP32 fold
@@ -98,7 +95,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
             const u8* from = p.w + ((u64) column * BN + at / p.K) * p.stride + at % p.K;
 #pragma unroll
             for (int i = 0; i < WGT / 16 / NT; ++i) {
-                const int c = threadIdx.x + i * NT;   // 64 копии куска: дорожки варпа — подряд идущие 512 Б
+                const int c = threadIdx.x + i * NT;
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(base + ACT + c * 16)), "l"(from + (u64) (c / 64) * 16 * p.stride + (c % 64) * 16) : "memory");
             }
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(full + st)) : "memory");
@@ -127,7 +124,7 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
         for (int s = 0; s < ST - LAG; ++s) issue(s);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN;
     const int g = lane >> 2, t = lane & 3;
-    int n = 0, sb = 0;   // sb — суперблоков масштабов пущено
+    int n = 0, sb = 0;
     for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {
         const int column = tile / p.bands, band = tile % p.bands;
         const int row0 = column * BN + wn * NJ * 16;
@@ -313,6 +310,120 @@ __global__ void __launch_bounds__(NT, 1) proto(const __grid_constant__ Args p) {
     }
 }
 
+struct RowArgs {
+    const u8* codes;
+    const float* scales;
+    const u8* w;
+    const u8* wc;
+    u64 stride;
+    unsigned short* out;
+    int K, N;
+};
+
+template <int GROUP_WARPS, int TILES, bool BLOCKS>
+__global__ void row(const __grid_constant__ RowArgs p) {
+    extern __shared__ __align__(16) u8 raw[];
+    u32* codes = reinterpret_cast<u32*>(raw);
+    float* xs = reinterpret_cast<float*>(raw + p.K);
+    for (int i = threadIdx.x; i < p.K / 4; i += GROUP_WARPS * 32) codes[i] = reinterpret_cast<const u32*>(p.codes)[i];
+    for (int i = threadIdx.x; i < p.K / 32; i += GROUP_WARPS * 32) xs[i] = p.scales[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, kblocks = p.K / 64;
+    const int tile0 = (blockIdx.x * GROUP_WARPS + warp) * TILES;
+    if (tile0 * 16 >= p.N) return;
+    auto chunk = [&](int j, int kb) -> const u8* {
+        const int tile = tile0 + j;
+        if constexpr (BLOCKS) return p.wc + ((u64) (tile / 16) * kblocks + kb) * (WGT + BN * 4) + tile % 16 * 1024;
+        const u64 at = (u64) kb * 1024;
+        return p.w + ((u64) tile * 16 + at / p.K) * p.stride + at % p.K;
+    };
+    uint4 next[TILES][2], super[TILES][2];
+    u32 pair[TILES][2];
+    auto fetch = [&](int kb) {
+#pragma unroll
+        for (int j = 0; j < TILES; ++j) {
+            const u8* from = chunk(j, kb);
+            next[j][0] = reinterpret_cast<const uint4*>(from)[2 * lane];
+            next[j][1] = reinterpret_cast<const uint4*>(from)[2 * lane + 1];
+            if (t) continue;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int tile = tile0 + j, r = g + 8 * h;
+                if constexpr (BLOCKS) pair[j][h] = reinterpret_cast<const u32*>(from + (16 - tile % 16) * 1024)[tile % 16 * 16 + r];
+                else {
+                    if (kb % 4 == 0) super[j][h] = *reinterpret_cast<const uint4*>(p.w + ((u64) tile * 16 + r) * p.stride + p.K + kb * 4);
+                    pair[j][h] = reinterpret_cast<const u32*>(&super[j][h])[kb % 4];
+                }
+            }
+        }
+    };
+    float acc[TILES][2] = {};
+    fetch(0);
+    for (int kb = 0; kb < kblocks; ++kb) {
+        uint4 q[TILES][2];
+        u32 k[TILES][2];
+#pragma unroll
+        for (int j = 0; j < TILES; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) { q[j][h] = next[j][h]; k[j][h] = pair[j][h]; }
+        if (kb + 1 < kblocks) fetch(kb + 1);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const u32 b0 = g ? 0 : codes[kb * 16 + half * 8 + t], b1 = g ? 0 : codes[kb * 16 + half * 8 + 4 + t];
+            const float x = xs[kb * 2 + half];
+#pragma unroll
+            for (int j = 0; j < TILES; ++j) {
+                const uint4 v = q[j][half];
+                const uint4 a = make_uint4(prmt(v.x, v.y, 0x6240u), prmt(v.x, v.y, 0x7351u), prmt(v.z, v.w, 0x6240u), prmt(v.z, v.w, 0x7351u));
+                int c[4] = {BIAS, BIAS, BIAS, BIAS};
+                mma_s8(c, a, b0, b1);
+                if (t) continue;
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    acc[j][h] = fma_rn(f16f((unsigned short) (half ? k[j][h] >> 16 : k[j][h])), x * product(c[2 * h]), acc[j][h]);
+            }
+        }
+    }
+    if (t) return;
+#pragma unroll
+    for (int j = 0; j < TILES; ++j)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const __nv_bfloat16 b = __float2bfloat16_rn(acc[j][h]);
+            p.out[(tile0 + j) * 16 + g + 8 * h] = *reinterpret_cast<const unsigned short*>(&b);
+        }
+}
+
+static const char* mode_name(int fold) {
+    switch (fold) {
+    case 1005: return "256-row blocks, load only";
+    case 1007: return "256-row blocks, int32 sum";
+    case 2032: return "256-row blocks, fold 32";
+    case 2064: return "256-row blocks, fold 64";
+    case 1010: return "mma16, cp.async, load only";
+    case 4032: return "mma16, cp.async, fold 32";
+    case 4064: return "mma16, cp.async, fold 64";
+    default: return "other";
+    }
+}
+
+struct Times { double cached, streamed; };
+
+template <class Call> Times timed(const Call& call, int copies, int repeats) {
+    cudaEvent_t s, e; CK(cudaEventCreate(&s)); CK(cudaEventCreate(&e));
+    double best[2] = {1e30, 1e30};
+    for (int rotated = 0; rotated < 2; ++rotated) {
+        for (int c = 0; c < copies; ++c) call(rotated ? c : 0);
+        CK(cudaDeviceSynchronize());
+        for (int set = 0; set < 5; ++set) {
+            CK(cudaEventRecord(s)); for (int r = 0; r < repeats; ++r) call(rotated ? r % copies : 0); CK(cudaEventRecord(e)); CK(cudaEventSynchronize(e));
+            float ms; CK(cudaEventElapsedTime(&ms, s, e)); best[rotated] = std::min(best[rotated], 1e3 * ms / repeats);
+        }
+    }
+    CK(cudaEventDestroy(s)); CK(cudaEventDestroy(e));
+    return {best[0], best[1]};
+}
+
 static float bf(unsigned short v) { u32 u = (u32) v << 16; float f; std::memcpy(&f, &u, 4); return f; }
 
 template <int ST, int FOLD, int LAG> void run(const char* name, const Args& p, const std::vector<int8_t>& a, const std::vector<float>& x, const std::vector<int8_t>& w, const std::vector<unsigned short>& k, const std::vector<float>& kf, int sms) {
@@ -322,13 +433,14 @@ template <int ST, int FOLD, int LAG> void run(const char* name, const Args& p, c
     cudaFuncAttributes at; CK(cudaFuncGetAttributes(&at, proto<ST, FOLD, LAG>)); regs = at.numRegs; spill = (int) at.localSizeBytes;
     const int grid = std::min(p.tiles, sms);
     cudaEvent_t s, e; CK(cudaEventCreate(&s)); CK(cudaEventCreate(&e));
-    auto call = [&] { proto<ST, FOLD, LAG><<<grid, NT, SMEM>>>(p); CK(cudaGetLastError()); };
-    call(); CK(cudaDeviceSynchronize());
-    double best = 1e30;
-    for (int set = 0; set < 5; ++set) {
-        CK(cudaEventRecord(s)); for (int r = 0; r < 20; ++r) call(); CK(cudaEventRecord(e)); CK(cudaEventSynchronize(e));
-        float ms; CK(cudaEventElapsedTime(&ms, s, e)); best = std::min(best, 1e3 * ms / 20);
-    }
+    auto call = [&](int copy) {
+        Args at = p;
+        at.w += (u64) copy * p.N * p.stride;
+        at.wc += (u64) copy * p.N * p.stride;
+        proto<ST, FOLD, LAG><<<grid, NT, SMEM>>>(at);
+        CK(cudaGetLastError());
+    };
+    const Times best = timed(call, p.copies, 20);
     std::vector<unsigned short> out((size_t) p.M * p.N);
     CK(cudaMemcpy(out.data(), p.out, out.size() * 2, cudaMemcpyDeviceToHost));
     std::mt19937 rng(3); double worst = 0;
@@ -344,13 +456,40 @@ template <int ST, int FOLD, int LAG> void run(const char* name, const Args& p, c
         }
         worst = std::max(worst, std::fabs(bf(out[(size_t) m * p.N + n]) - ref) / mag);
     }
-    std::printf("| %s | ST %d-%d | fold %d | %d рег., стек %d | %.1f мкс | погрешность %.1e |\n", name, ST, LAG, FOLD, regs, spill, best, worst);
+    std::printf("| %s | GEMM 512 rows | %s | stages %d-%d | %d regs, stack %d | cached %.1f us | streamed %.1f us | error %.1e |\n", name, mode_name(FOLD), ST, LAG, regs, spill, best.cached, best.streamed, worst);
+}
+
+template <int GROUP_WARPS, int TILES, bool BLOCKS> void run_row(const char* name, const RowArgs& p, int copies, const std::vector<int8_t>& a, const std::vector<float>& x, const std::vector<int8_t>& w, const std::vector<float>& kf) {
+    const int smem = p.K + p.K / 8, grid = p.N / (GROUP_WARPS * TILES * 16);
+    CK(cudaFuncSetAttribute(row<GROUP_WARPS, TILES, BLOCKS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    auto call = [&](int copy) {
+        RowArgs at = p;
+        at.w += (u64) copy * p.N * p.stride;
+        at.wc += (u64) copy * p.N * p.stride;
+        row<GROUP_WARPS, TILES, BLOCKS><<<grid, GROUP_WARPS * 32, smem>>>(at);
+        CK(cudaGetLastError());
+    };
+    const Times best = timed(call, copies, 60);
+    std::vector<unsigned short> out(p.N);
+    CK(cudaMemcpy(out.data(), p.out, out.size() * 2, cudaMemcpyDeviceToHost));
+    double worst = 0;
+    for (int n = 0; n < p.N; n += 7) {
+        double ref = 0, mag = 0;
+        for (int b = 0; b < p.K / 32; ++b) {
+            int sum = 0;
+            for (int c = 0; c < 32; ++c) sum += (int) a[b * 32 + c] * w[(size_t) n * p.K + b * 32 + c];
+            const double v = (double) sum * x[b] * kf[(size_t) n * (p.K / 32) + b];
+            ref += v; mag += std::fabs(v);
+        }
+        worst = std::max(worst, std::fabs(bf(out[n]) - ref) / mag);
+    }
+    std::printf("| %s | GEMV 1 row | %s | %d warps x %d tiles | cached %.1f us | streamed %.1f us | error %.1e |\n", name, BLOCKS ? "256-row blocks" : "mma16", GROUP_WARPS, TILES, best.cached, best.streamed, worst);
 }
 
 int main() {
     int sms = 0; CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
     int smem = 0; CK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
-    std::printf("SM %d, разделяемая %d\n", sms, smem);
+    std::printf("%d SMs, %d B of shared memory a block\n", sms, smem);
     const int M = 512;
     for (const auto& [K, N, name] : {std::tuple<int, int, const char*>{2048, 12288, "gated_delta"}, {4096, 2048, "output"}}) {
         std::mt19937 rng(7);
@@ -389,11 +528,26 @@ int main() {
             for (int r = 0; r < 256; ++r) std::memcpy(block + 16384 + r * 4, &k[(size_t) (c * 256 + r) * (K / 32) + kb * 2], 4);
         }
         Args p{}; void *da, *dw, *o, *dc;
-        CK(cudaMalloc(&dc, wc.size())); CK(cudaMemcpy(dc, wc.data(), wc.size(), cudaMemcpyHostToDevice)); p.wc = (const u8*) dc;
-        CK(cudaMalloc(&da, ai.size())); CK(cudaMalloc(&dw, wi.size())); CK(cudaMalloc(&o, (size_t) M * N * 2));
-        CK(cudaMemcpy(da, ai.data(), ai.size(), cudaMemcpyHostToDevice)); CK(cudaMemcpy(dw, wi.data(), wi.size(), cudaMemcpyHostToDevice));
+        p.copies = (int) (((size_t) 96 << 20) / wi.size()) + 1;
+        CK(cudaMalloc(&dc, wc.size() * p.copies)); p.wc = (const u8*) dc;
+        CK(cudaMalloc(&da, ai.size())); CK(cudaMalloc(&dw, wi.size() * p.copies)); CK(cudaMalloc(&o, (size_t) M * N * 2));
+        CK(cudaMemcpy(da, ai.data(), ai.size(), cudaMemcpyHostToDevice));
+        for (int c = 0; c < p.copies; ++c) {
+            CK(cudaMemcpy((u8*) dc + c * wc.size(), wc.data(), wc.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy((u8*) dw + c * wi.size(), wi.data(), wi.size(), cudaMemcpyHostToDevice));
+        }
         p.act = (const u8*) da; p.w = (const u8*) dw; p.stride = stride; p.out = (unsigned short*) o; p.M = M; p.K = K; p.N = N;
         p.bands = (M + BM - 1) / BM; p.columns = (N + BN - 1) / BN; p.tiles = p.bands * p.columns;
+        void *dr, *dx;
+        CK(cudaMalloc(&dr, K)); CK(cudaMemcpy(dr, a.data(), K, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&dx, K / 8)); CK(cudaMemcpy(dx, x.data(), K / 8, cudaMemcpyHostToDevice));
+        const RowArgs r{(const u8*) dr, (const float*) dx, p.w, p.wc, stride, p.out, K, N};
+        for (int pass = 0; pass < 2; ++pass) {
+            run_row<8, 1, false>(name, r, p.copies, a, x, w, kf); run_row<8, 1, true>(name, r, p.copies, a, x, w, kf);
+            run_row<4, 2, false>(name, r, p.copies, a, x, w, kf); run_row<4, 2, true>(name, r, p.copies, a, x, w, kf);
+            run_row<8, 2, false>(name, r, p.copies, a, x, w, kf); run_row<8, 2, true>(name, r, p.copies, a, x, w, kf);
+        }
+        CK(cudaFree(dr)); CK(cudaFree(dx));
         run<3, 1005, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 1007, 0>(name, p, a, x, w, k, kf, sms);
         run<3, 2032, 0>(name, p, a, x, w, k, kf, sms);
