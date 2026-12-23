@@ -2315,45 +2315,57 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         strict_res.overall.params
     );
 
-    // 3. Mixed segmented gated_delta_project (QW=iq4xs, GW=q4k, AW=bf16, BW=bf16):
-    // K64=1 folds iq4xs while q4k consumes per-half (d_64, d_64 * sum_q_h) and
-    // bf16 consumes stage_row_s8_and_act<..., GROUP64=true>.
+    // 3. Mixed segmented gated_delta_project: K64=1 folds q3k while q4k
+    // consumes per-half (d_64, d_64 * sum_q_h).
+    gated_delta_folds_match_int16(&device, q3k, Format::Q4K, &[1], &mut rng);
+}
+
+#[test]
+fn cuda_int8_folds_of_group32_weights_match_int16() {
+    let Some(device) = cuda() else { return };
+    gated_delta_folds_match_int16(&device, Format::Q8, Format::Q8, &[0, 1, 2, 4], &mut Rng(6432));
+}
+
+fn gated_delta_folds_match_int16(device: &Device, qkv: Format, gate: Format, folds: &[u64], rng: &mut Rng) {
+    let charges = seismic::Charges::tally(device);
+    let (h, rows) = (256usize, 70usize);
     let (nk, nv, w) = (2usize, 4usize, 32usize);
     let qkv_rows = (2 * nk + nv) * w;
     let z_rows = nv * w;
-    let qkv_w = weight(&device, q3k, qkv_rows, h, &mut rng);
-    let gate_w = weight(&device, Format::Q4K, z_rows, h, &mut rng);
+    let absent = f32_tensor(device, &[0], &[]);
+    let qkv_w = weight(device, qkv, qkv_rows, h, rng);
+    let gate_w = weight(device, gate, z_rows, h, rng);
     let alpha_w = bf16_tensor(
-        &device,
+        device,
         &[nv as u64, h as u64],
         &(0..nv * h).map(|_| bf16_round(rng.uniform(-0.5, 0.5))).collect::<Vec<_>>(),
     );
     let beta_w = f32_tensor(
-        &device,
+        device,
         &[nv as u64, h as u64],
         &(0..nv * h).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>(),
     );
     let hidden = f32_tensor(
-        &device,
+        device,
         &[rows as u64, h as u64],
         &(0..rows * h).map(|_| rng.uniform(-1.5, 1.5)).collect::<Vec<_>>(),
     );
     let norm = f32_tensor(
-        &device,
+        device,
         &[h as u64],
         &(0..h).map(|_| rng.uniform(0.5, 1.5)).collect::<Vec<_>>(),
     );
     let entry = gated_delta_project::native_entry_with(gated_delta_project::Elements {
         NW: Element::f32(),
-        QW: q3k.resident(),
-        GW: Format::Q4K.resident(),
+        QW: qkv.resident(),
+        GW: gate.resident(),
         AW: Element::bf16(),
         BW: Element::f32(),
         A: Element::bf16(),
     });
     let run_gd = |int8: u64, k64: u64| -> Vec<f32> {
         let spec = declared::declared(
-            &device,
+            device,
             &entry,
             |dim| match dim {
                 "H" => h as u64,
@@ -2369,7 +2381,7 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         .unwrap();
         assert_eq!(spec.param("INT8"), Some(int8), "expected INT8={int8}");
         assert_eq!(spec.param("K64"), Some(k64), "expected K64={k64}");
-        let out = declared::prepared(&device, &entry, &spec)
+        let out = declared::prepared(device, &entry, &spec)
             .unwrap()
             .call(
                 &charges,
@@ -2389,36 +2401,39 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
             .value;
         read_bf16(&out)
     };
-    let gd_ref = run_gd(0, 0);
-    let gd_k64 = run_gd(1, 1);
+    let int16 = run_gd(0, 0);
     let total_cols = qkv_rows + z_rows + 2 * nv;
-    assert_eq!(gd_ref.len(), rows * total_cols);
-    assert_eq!(gd_k64.len(), rows * total_cols);
+    assert_eq!(int16.len(), rows * total_cols);
     let segments = [
-        ("qkv (q3k K64)", 0usize, qkv_rows, 0.02f64),
-        ("gate (q4k per-half)", qkv_rows, qkv_rows + z_rows, 0.02f64),
+        ("qkv", 0usize, qkv_rows, 0.02f64),
+        ("gate", qkv_rows, qkv_rows + z_rows, 0.02f64),
         ("alpha (bf16 dense S8)", qkv_rows + z_rows, qkv_rows + z_rows + nv, 0.02f64),
         ("beta (f32 non-S8)", qkv_rows + z_rows + nv, total_cols, 1e-4f64),
     ];
-    for (name, c0, c1, max_rel_rms) in segments {
-        let mut err_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for row in 0..rows {
-            for col in c0..c1 {
-                let idx = row * total_cols + col;
-                let r = gd_ref[idx];
-                let c = gd_k64[idx];
-                assert!(c.is_finite(), "non-finite {name} output at ({row},{col}): {c}");
-                let d = (c - r) as f64;
-                err_sq += d * d;
-                ref_sq += (r as f64) * (r as f64);
+    for &fold in folds {
+        let folded = run_gd(1, fold);
+        assert_eq!(folded.len(), rows * total_cols);
+        for (name, c0, c1, max_rel_rms) in segments {
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for row in 0..rows {
+                for col in c0..c1 {
+                    let idx = row * total_cols + col;
+                    let r = int16[idx];
+                    let c = folded[idx];
+                    assert!(c.is_finite(), "non-finite {name} output at ({row},{col}): {c}");
+                    let d = (c - r) as f64;
+                    err_sq += d * d;
+                    ref_sq += (r as f64) * (r as f64);
+                }
             }
+            let rel_rms = (err_sq / ref_sq.max(1e-30)).sqrt();
+            println!("gated_delta_project {qkv:?}/{gate:?} K64={fold} {name}: relative RMS {rel_rms:.6}");
+            assert!(
+                rel_rms <= max_rel_rms,
+                "gated_delta_project {qkv:?}/{gate:?} K64={fold} {name}: relative RMS {rel_rms:.6} exceeds {max_rel_rms}"
+            );
         }
-        let rel_rms = (err_sq / ref_sq.max(1e-30)).sqrt();
-        assert!(
-            rel_rms <= max_rel_rms,
-            "mixed segmented gated_delta_project {name} relative RMS {rel_rms:.6} exceeds {max_rel_rms}"
-        );
     }
 }
 
