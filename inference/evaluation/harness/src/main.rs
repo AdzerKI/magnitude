@@ -292,6 +292,8 @@ struct EngineArgs {
     /// sized by host memory.
     #[arg(long, value_name = "BYTES")]
     device_room: Option<u64>,
+    #[arg(long, value_name = "ROWS", value_parser = positive, help = "Rows of one prefill forward; the engine's own choice when absent")]
+    prefill_rows: Option<usize>,
     #[command(flatten)]
     pin: development::PinArgs,
     #[command(flatten)]
@@ -400,6 +402,9 @@ fn engine_options(
                 .map_err(|error| format!("--kv-codec: {error}"))?,
             numerical_profile,
             weight_bound: engine.weight_bound(),
+            prefill: engine
+                .prefill_rows
+                .map_or(magnitude_scheduler::PrefillAllowance::Auto, magnitude_scheduler::PrefillAllowance::Explicit),
             budget,
             fresh: Cell::new(engine.fresh_tuning),
             tuning_trace: inputs.run.path(tuning::TRACE),

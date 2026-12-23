@@ -39,6 +39,7 @@ pub struct EngineOptions {
     /// The bound on each load's weights: a cap on every weight byte, or the
     /// device's room alone (`ModelPolicy::weight_bound`).
     pub weight_bound: Option<magnitude_executor::WeightBound>,
+    pub prefill: magnitude_scheduler::PrefillAllowance,
     pub budget: std::time::Duration,
     /// Search afresh in the Prepare of the run's first load. Later loads of
     /// the run reuse what it stored, as any later load would.
@@ -122,7 +123,7 @@ pub fn configuration(
         },
         context_tokens: Some(load.context_tokens),
         service: ServiceLimits {
-            prefill: magnitude_scheduler::PrefillAllowance::Auto,
+            prefill: options.prefill,
             decode_tokens: load.decode_rows,
             decode_share: 0.5,
             locality_seconds: 1.0,
