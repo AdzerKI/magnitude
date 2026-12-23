@@ -5540,6 +5540,16 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
     }
 }
 
+template <bool ENTRIES, class W>
+__device__ __forceinline__ void gemm_rescaled_half(const W &w, const typename W::Raw &raw, const float *coefficients,
+                                                   int j_tile, u32 g, int h, u32 (&r)[4]) {
+    w.template s8_half<packets::points_of<>, ENTRIES>(raw, h, r);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        r[i] = packets::s8_scaled(r[i],
+                                  __float_as_int(coefficients[(j_tile * 16 + g + 8 * (i % 2)) * 4 + 1 + h]));
+}
+
 template <class Shape, bool ENTRIES, bool PAIR, class WA, class WB>
 __device__ __forceinline__ void gemm_tile_s8_sums(int (&sum_a)[Shape::MI][2][4], int (&sum_b)[Shape::MI][2][4],
                                                   const WA &wa, const typename WA::Raw &raw_a,
@@ -5549,19 +5559,12 @@ __device__ __forceinline__ void gemm_tile_s8_sums(int (&sum_a)[Shape::MI][2][4],
     constexpr int PITCH = Shape::template A_PITCH<true>;
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4;
-    auto scaled = [&](const auto &w, const auto &raw, const float *coefficients, int h, u32 (&r)[4]) {
-        w.template s8_half<packets::points_of<>, ENTRIES>(raw, h, r);
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            r[i] = packets::s8_scaled(
-                r[i], __float_as_int(coefficients[(j_tile * 16 + g + 8 * (i % 2)) * 4 + 1 + h]));
-    };
     u32 ra[2][4], rb[2][4];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        scaled(wa, raw_a, coefficients_a, h, ra[h]);
+        gemm_rescaled_half<ENTRIES>(wa, raw_a, coefficients_a, j_tile, g, h, ra[h]);
         if constexpr (PAIR)
-            scaled(wb, raw_b, coefficients_b, h, rb[h]);
+            gemm_rescaled_half<ENTRIES>(wb, raw_b, coefficients_b, j_tile, g, h, rb[h]);
     }
 #pragma unroll
     for (int mi = 0; mi < Shape::MI; ++mi) {
