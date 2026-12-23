@@ -2814,6 +2814,11 @@ template <class Shape, class WA, class WB, bool S8, class Operands> struct GemmA
 };
 template <class Shape, class WA, class WB, bool S8, class Operands>
 using GemmActiveShape = typename GemmActiveShapeHelper<Shape, WA, WB, S8, Operands>::type;
+template <class Shape, u32 FOLD>
+using GemmS8Shape =
+    typename SelectType<(FOLD >= 2 && Shape::WM == 1 && Shape::WN == 8 && Shape::BM >= 128),
+                        GemmShape<Shape::BM, 2, 4, Shape::STAGES, Shape::ORDERED, Shape::ROTATE, Shape::SPAN>,
+                        Shape>::type;
 // Entries with few output columns split their GEMM over K into SPLIT shares
 // up to SPLIT_ROWS rows (the declarations' grid z `1 + min(1, 128 / rows)`,
 // partials scratch and finalize launch): their block columns alone leave most
@@ -5554,41 +5559,41 @@ __device__ __forceinline__ void gemm_rescaled_half(const W &w, const typename W:
                                   __float_as_int(coefficients[(j_tile * 16 + g + 8 * (i % 2)) * 4 + 1 + h]));
 }
 
-template <class Shape, bool ENTRIES, bool PAIR, class WA, class WB>
-__device__ __forceinline__ void gemm_tile_s8_sums(int (&sum_a)[Shape::MI][2][4], int (&sum_b)[Shape::MI][2][4],
-                                                  const WA &wa, const typename WA::Raw &raw_a,
-                                                  const float *coefficients_a, const WB &wb,
-                                                  const typename WB::Raw &raw_b, const float *coefficients_b,
-                                                  int j_tile, const u8 *base, u32 wm, u32 live_tiles) {
+template <class Shape, bool ENTRIES, bool PAIR, int STREAMS, class WA, class WB>
+__device__ __forceinline__ void gemm_tiles_s8_sums(int (&sums)[STREAMS][Shape::NJ][Shape::MI][2][4], const WA &wa,
+                                                   const typename WA::Raw (&raw_a)[Shape::NJ],
+                                                   const float *coefficients_a, const WB &wb,
+                                                   const typename WB::Raw (&raw_b)[Shape::NJ],
+                                                   const float *coefficients_b, const u8 *base, u32 wm,
+                                                   u32 live_tiles) {
     constexpr int PITCH = Shape::template A_PITCH<true>;
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4;
-    u32 ra[2][4], rb[2][4];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        gemm_rescaled_half<ENTRIES>(wa, raw_a, coefficients_a, j_tile, g, h, ra[h]);
-        if constexpr (PAIR)
-            gemm_rescaled_half<ENTRIES>(wb, raw_b, coefficients_b, j_tile, g, h, rb[h]);
-    }
+        u32 r[STREAMS][Shape::NJ][4];
 #pragma unroll
-    for (int mi = 0; mi < Shape::MI; ++mi) {
-        if (mi > 0 && (u32)mi >= live_tiles)
-            continue;
-        const u32 row = wm * (Shape::MI * 16) + mi * 16;
+        for (int j = 0; j < Shape::NJ; ++j) {
+            gemm_rescaled_half<ENTRIES>(wa, raw_a[j], coefficients_a, j, g, h, r[0][j]);
+            if constexpr (PAIR)
+                gemm_rescaled_half<ENTRIES>(wb, raw_b[j], coefficients_b, j, g, h, r[1][j]);
+        }
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
+        for (int mi = 0; mi < Shape::MI; ++mi) {
+            if (mi > 0 && (u32)mi >= live_tiles)
+                continue;
+            const u32 row = wm * (Shape::MI * 16) + mi * 16;
             u32 a[4];
             seismic_ldmatrix_x4(a, base + (row + lane % 16) * PITCH + h * 32 + (lane / 16) * 16);
-            const u32 a0[2] = {ra[h][0], ra[h][2]};
-            const u32 a1[2] = {ra[h][1], ra[h][3]};
-            seismic_mma_m16n8k32_s8(sum_a[mi][0], a, a0);
-            seismic_mma_m16n8k32_s8(sum_a[mi][1], a, a1);
-            if constexpr (PAIR) {
-                const u32 b0[2] = {rb[h][0], rb[h][2]};
-                const u32 b1[2] = {rb[h][1], rb[h][3]};
-                seismic_mma_m16n8k32_s8(sum_b[mi][0], a, b0);
-                seismic_mma_m16n8k32_s8(sum_b[mi][1], a, b1);
-            }
+#pragma unroll
+            for (int s = 0; s < STREAMS; ++s)
+#pragma unroll
+                for (int j = 0; j < Shape::NJ; ++j) {
+                    const u32 b0[2] = {r[s][j][0], r[s][j][2]};
+                    const u32 b1[2] = {r[s][j][1], r[s][j][3]};
+                    seismic_mma_m16n8k32_s8(sums[s][j][mi][0], a, b0);
+                    seismic_mma_m16n8k32_s8(sums[s][j][mi][1], a, b1);
+                }
         }
     }
 }
@@ -5710,7 +5715,7 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
     };
 
     constexpr u32 FOLD = Rows::fold();
-    constexpr bool RESCALED = FOLD != 0 && s8_rescaled<WA>() && (!PAIR || s8_rescaled<WB>());
+    constexpr bool RESCALED = FOLD > 2 && s8_rescaled<WA>() && (!PAIR || s8_rescaled<WB>());
     constexpr int SUM_STREAMS = RESCALED && PAIR ? 2 : 1;
     int sums[SUM_STREAMS][RESCALED ? NJ : 1][RESCALED ? MI : 1][2][4];
     float acc[2][NJ][MI][2][4];
@@ -5774,11 +5779,8 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
                             for (int e = 0; e < 8; ++e)
                                 sums[s][j][mi][e / 4][e % 4] = GEMM_S8_BIAS;
             }
-#pragma unroll
-            for (int j = 0; j < NJ; ++j)
-                gemm_tile_s8_sums<Shape, ENTRIES, PAIR>(sums[0][j], sums[SUM_STREAMS - 1][j], wa, raw_a[j],
-                                                        coefficients_a, wb, raw_b[j], coefficients_b, j, base, wm,
-                                                        live_tiles);
+            gemm_tiles_s8_sums<Shape, ENTRIES, PAIR>(sums, wa, raw_a, coefficients_a, wb, raw_b, coefficients_b, base,
+                                                     wm, live_tiles);
             if (kb + 1 == kblocks || (at + 1) % FOLD == 0) {
 #pragma unroll
                 for (int j = 0; j < NJ; ++j) {
@@ -6050,11 +6052,14 @@ __device__ __forceinline__ void gemm_rows(u8 *shared, const Rows &source, u32 M,
     // The launch declares at least this layout's bytes: the 16-bit bound, or
     // with two blocks an SM the weights' int8 layout bound
     // (`dense.seismic`'s INT8_LAYOUT, under BLOCKS).
-    require_dynamic_shared(ActiveShape::template LAYOUT_BYTES<WA, WB, S8, Operands::FP4, Operands::MXFP8>);
-    if constexpr (S8)
-        gemm_segment_s8<ActiveShape>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
-    else
+    if constexpr (S8) {
+        using S8Shape = GemmS8Shape<ActiveShape, Rows::fold()>;
+        require_dynamic_shared(S8Shape::template LAYOUT_BYTES<WA, WB, true, false, false>);
+        gemm_segment_s8<S8Shape>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
+    } else {
+        require_dynamic_shared(ActiveShape::template LAYOUT_BYTES<WA, WB, S8, Operands::FP4, Operands::MXFP8>);
         gemm_segment<ActiveShape, Operands>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts, row_max);
+    }
 }
 
 // The rows a GEMM reads on either path: `act` is the A rows (row stride
