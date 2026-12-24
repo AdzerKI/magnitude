@@ -19,15 +19,16 @@
 // head).
 //
 // `prepare`, one block per (piece, key head): convolution, SiLU and L2 norms
-// of the piece's q/k rows and of the v rows of the key head's value heads,
-// the form's products, A and D, and per value head Tb (forward substitution,
-// one lane per column). It writes per value head the f16 v rows, Tb and D,
-// then the form's operands and gates.
+// of the piece's q/k rows and, for `Decay<.., W>`, of the v rows of the key
+// head's value heads, the form's products, A and D, and per value head Tb
+// (forward substitution, one lane per column). It writes per value head those
+// f16 v rows, Tb and D, then the form's operands and gates.
 // `scan`, one block per (ROWS state rows, value head, slot): each warp keeps
 // 16 state rows as m16n8k16 accumulators (S rows by key columns, F32) and
 // applies the slot's pieces in order on tensor cores (f16 operands, F32
 // accumulation), the next piece's operands staged into shared memory with
-// cp.async while the current one computes. The scan starts from the slot's
+// cp.async while the current one computes (for `Decay<.., 1>` with v's raw
+// inputs, which the lanes convolve). The scan starts from the slot's
 // source version (the bank's state advanced by its tape rows with the step's
 // update) and publishes the state after the last piece, with the window; the
 // rows after the stop row then advance row-sequentially from that state with
@@ -59,36 +60,35 @@ constexpr int PIECE = SEISMIC_CONST_CUDA_CHUNK_PIECE;
 constexpr int GROUP = NV / NK;
 constexpr int PREPARE_THREADS = 256;
 constexpr int PREPARE_WARPS = PREPARE_THREADS / 32;
-// Prepare vectors per row (q, k, and each value head's v). The convolution
+// Prepare vectors per row (q, k, and each value head's recorded v). The convolution
 // work is PARTS x RUNS runs of ROW_RUN consecutive rows of one vector, dealt
 // round-robin to the warps. ROW_RUN (a divisor of PIECE) minimizes the rows a
 // warp convolves, ceil(runs / warps) x ROW_RUN, preferring longer runs (each
 // run reloads the C - 1 window rows before it). The run split never changes
 // result bits: every row's convolution is computed the same way.
-constexpr int PARTS = 2 + GROUP;
-__host__ __device__ constexpr int prepare_row_run() {
+__host__ __device__ constexpr int prepare_row_run(int parts) {
     int best = PIECE;
     for (int run = PIECE; run >= 1; run /= 2) {
-        const int runs = PARTS * (PIECE / run);
+        const int runs = parts * (PIECE / run);
         const int rows = (runs + PREPARE_WARPS - 1) / PREPARE_WARPS * run;
-        const int best_runs = PARTS * (PIECE / best);
+        const int best_runs = parts * (PIECE / best);
         if (rows < (best_runs + PREPARE_WARPS - 1) / PREPARE_WARPS * best) best = run;
     }
     return best;
 }
-constexpr int ROW_RUN = prepare_row_run();
-constexpr int RUNS = PIECE / ROW_RUN;
 static_assert(NV % NK == 0 && W % 32 == 0, "chunk geometry");
 static_assert(PIECE * PIECE == PREPARE_THREADS, "one prepare thread per (t, s) pair");
 static_assert(GROUP <= 8, "the prepare block's static shared memory holds up to eight value heads per key head");
 static_assert(SEISMIC_CONVOLUTION_STRIDE_1 == 1 && SEISMIC_CONVOLUTION_STRIDE_0 == C,
               "convolution taps are contiguous");
 
-// A value head's piece record starts with its v rows, Tb and D; the form
-// appends its own operands and gates.
+// A value head's piece record starts with its recorded v rows, Tb and D; the
+// form appends its own operands and gates.
 constexpr u64 RECORD_V = 0;                                       // f16 [16][W]
-constexpr u64 RECORD_TB = static_cast<u64>(PIECE) * W * 2;        // f16 [16][16]
-constexpr u64 RECORD_D = RECORD_TB + PIECE * PIECE * 2;           // f16 [16][16]
+template <bool RECORDS_V>
+constexpr u64 RECORD_TB = RECORDS_V ? static_cast<u64>(PIECE) * W * 2 : 0;    // f16 [16][16]
+template <bool RECORDS_V>
+constexpr u64 RECORD_D = RECORD_TB<RECORDS_V> + PIECE * PIECE * 2;            // f16 [16][16]
 
 // The slot's chunked pieces (the rows before its stop row): none for a
 // sequential (short) slot.
@@ -304,13 +304,15 @@ struct Decay<Rule, 1> {
     // keys of the state update.
     static constexpr int QUERIES = 0, KEYS = W, KEYS_LOW = 2 * W, UPDATE_KEYS = W, UPDATE_KEYS_LOW = 2 * W;
     static constexpr u64 OPERAND_BYTES = static_cast<u64>(NK) * PIECE * OPERAND_WIDTH * 2;
-    static constexpr u64 RECORD_GATES = RECORD_D + PIECE * PIECE * 2;  // f32 gamma [16], tail [16], last, 3 pad
+    static constexpr bool RECORDS_V = false;
+    static constexpr u64 RECORD_GATES = RECORD_D<RECORDS_V> + PIECE * PIECE * 2;  // f32 gamma [16], tail [16], last, 3 pad
     static constexpr int GATES = 2 * PIECE + 4;
     static constexpr u64 RECORD_BYTES = RECORD_GATES + GATES * 4;
     static constexpr u64 PIECE_BYTES = OPERAND_BYTES + NV * RECORD_BYTES;
     static_assert(RECORD_BYTES % 16 == 0 && OPERAND_BYTES % 16 == 0, "16-byte scratch records");
-    // A scan stage's shared bytes beyond its 32 per state row.
-    static constexpr unsigned STAGE_BYTES = 96 * W + 1680;
+    __host__ __device__ static constexpr unsigned stage_bytes(unsigned rows) {
+        return 96 * W + 4 * (PIECE + C - 1) * (rows + 4) + 1424;
+    }
 
     __device__ static u8 *record(u8 *pieces, int piece, int head) {
         return pieces + static_cast<u64>(piece) * PIECE_BYTES + OPERAND_BYTES +
@@ -389,7 +391,7 @@ struct Decay<Rule, 1> {
                 const float decay = s <= t && t < n ? (s < t ? expf(G[t] - G[s]) : 1.0f) : 0.0f;
                 system[member][t][s] = s < t ? beta[member][t] * decay * key_dot : 0.0f;
                 u8 *out = record(pieces, blockIdx.x, member_head(base, key_head, member));
-                reinterpret_cast<u16 *>(out + RECORD_D)[t * PIECE + s] =
+                reinterpret_cast<u16 *>(out + RECORD_D<RECORDS_V>)[t * PIECE + s] =
                     seismic_f32_to_f16(s <= t && t < n ? decay * query_dot : 0.0f);
                 if (threadIdx.x < PIECE) {
                     const float last = G[PIECE - 1];
@@ -424,14 +426,15 @@ struct Decay<Rule, W> {
     static_assert(W <= 128, "the prepare block's static shared memory holds per-channel decays to W 128");
     static constexpr int OPERAND_WIDTH = 5 * W;
     static constexpr int QUERIES = 0, KEYS = W, KEYS_LOW = 2 * W, UPDATE_KEYS = 3 * W, UPDATE_KEYS_LOW = 4 * W;
-    static constexpr u64 RECORD_ROWS = RECORD_D + PIECE * PIECE * 2;                               // f16 [16][5W]
+    static constexpr bool RECORDS_V = true;
+    static constexpr u64 RECORD_ROWS = RECORD_D<RECORDS_V> + PIECE * PIECE * 2;                    // f16 [16][5W]
     static constexpr u64 RECORD_GATES = RECORD_ROWS + static_cast<u64>(PIECE) * OPERAND_WIDTH * 2;  // f32 [W]
     static constexpr int GATES = W;
     static constexpr u64 RECORD_BYTES = RECORD_GATES + GATES * 4;
     static constexpr u64 PIECE_BYTES = NV * RECORD_BYTES;
     static_assert(RECORD_BYTES == 196 * W + 1024, "the declaration's pieces bytes");
     static_assert(RECORD_BYTES % 16 == 0 && RECORD_GATES % 16 == 0, "16-byte scratch records");
-    static constexpr unsigned STAGE_BYTES = 164 * W + 1536;
+    __host__ __device__ static constexpr unsigned stage_bytes(unsigned rows) { return 164 * W + 32 * rows + 1536; }
 
     __device__ static u8 *record(u8 *pieces, int piece, int head) {
         return pieces + static_cast<u64>(piece) * PIECE_BYTES + static_cast<u64>(head) * RECORD_BYTES;
@@ -511,7 +514,7 @@ struct Decay<Rule, W> {
             }
             system[member][t][s] = s < t ? beta[member][t] * (kk[0] + kk[1]) : 0.0f;
             u8 *out = record(pieces, blockIdx.x, head);
-            reinterpret_cast<u16 *>(out + RECORD_D)[t * PIECE + s] =
+            reinterpret_cast<u16 *>(out + RECORD_D<RECORDS_V>)[t * PIECE + s] =
                 seismic_f32_to_f16(t < n ? qk_dot[0] + qk_dot[1] : 0.0f);
             u16 *rows = reinterpret_cast<u16 *>(out + RECORD_ROWS);
             float last[CPL];
@@ -594,9 +597,12 @@ __device__ __forceinline__ void prepare(const typename Rule::Inputs &in, u8 *pie
     __shared__ float system[GROUP][PIECE][PIECE + 1];
 
     // Rows: the key head's q and k (L2-normalized, q scaled by W^-1/2) and
-    // the v rows of its value heads. A run is one vector (part) of ROW_RUN
+    // its value heads' recorded v rows. A run is one vector (part) of ROW_RUN
     // consecutive rows; its warp holds CPL channels per lane and slides the
     // convolution window along the run so each input row is loaded once.
+    constexpr int PARTS = Form::RECORDS_V ? 2 + GROUP : 2;
+    constexpr int ROW_RUN = prepare_row_run(PARTS);
+    constexpr int RUNS = PIECE / ROW_RUN;
     u16 *operands = reinterpret_cast<u16 *>(Form::operands(pieces, blockIdx.x, key_head, 0));
     for (int item = warp; item < PARTS * RUNS; item += PREPARE_WARPS) {
         const int part = item % PARTS;
@@ -678,7 +684,7 @@ __device__ __forceinline__ void prepare(const typename Rule::Inputs &in, u8 *pie
     const int lane16 = threadIdx.x % PIECE;
     if (member < GROUP) {
         u16 *tb = reinterpret_cast<u16 *>(
-            Form::record(pieces, blockIdx.x, member_head(base, key_head, member)) + RECORD_TB);
+            Form::record(pieces, blockIdx.x, member_head(base, key_head, member)) + RECORD_TB<Form::RECORDS_V>);
         float x[PIECE];
 #pragma unroll
         for (int i = 0; i < PIECE; ++i) {
@@ -693,30 +699,106 @@ __device__ __forceinline__ void prepare(const typename Rule::Inputs &in, u8 *pie
     }
 }
 
+template <unsigned ROWS, bool RECORDS_V>
+struct StagedV;
+
+template <unsigned ROWS>
+struct StagedV<ROWS, true> {
+    static constexpr int PITCH = ROWS + 8;
+    static constexpr int CHUNKS = PIECE * ROWS * 2 / 16;
+    u16 rows[PIECE * PITCH];
+
+    struct Lane {
+        __device__ Lane(const recurrent::Inputs &, int, int) {}
+    };
+
+    __device__ __forceinline__ void load(const recurrent::Inputs &, const recurrent::Slot &, int, int, int row0,
+                                         const u8 *record, int chunk) {
+        const int t = chunk / (ROWS / 8);
+        const int c = 8 * (chunk % (ROWS / 8));
+        seismic_cp_async_16(rows + t * PITCH + c, record + RECORD_V + (static_cast<u64>(t) * W + row0 + c) * 2);
+    }
+    __device__ __forceinline__ void fragment(const Lane &, int, int first, int row, float (&out)[4]) const {
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            out[e] = seismic_f16_to_f32(rows[(first + (e & 1)) * PITCH + row + 8 * (e / 2)]);
+    }
+};
+
+template <unsigned ROWS>
+struct StagedV<ROWS, false> {
+    static constexpr int INPUT_ROWS = C - 1 + PIECE;
+    static constexpr int PITCH = 4 * (ROWS + 4);
+    static constexpr int ROW_CHUNKS = ROWS * Act::bytes / 16;
+    static constexpr int CHUNKS = INPUT_ROWS * ROW_CHUNKS;
+    u8 inputs[INPUT_ROWS * PITCH];
+
+    struct Lane {
+        float weights[2][C];
+        __device__ Lane(const recurrent::Inputs &in, int head, int state_row) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+                element::f32_span<C>(
+                    in.convolution + static_cast<u64>((2 * NK + head) * W + state_row + 8 * half) * C, weights[half]);
+        }
+    };
+
+    __device__ __forceinline__ void load(const recurrent::Inputs &in, const recurrent::Slot &slot, int piece,
+                                         int head, int row0, const u8 *, int chunk) {
+        [[maybe_unused]] const seismic_words_t &seismic_words_value = *in.words;
+        const int input = chunk / ROW_CHUNKS;
+        const int byte = 16 * (chunk % ROW_CHUNKS);
+        if (input >= C - 1 + recurrent::piece_of<PIECE>(slot, piece).count) return;
+        const int position = piece * PIECE + input - (C - 1);
+        const int channel = (2 * NK + head) * W + row0;
+        const u8 *source =
+            position < 0 ? recurrent::window_at(in, slot.source, slot.taped + C - 1 + position, channel).bytes()
+                         : in.projection + (static_cast<u64>(slot.lo + position) * SEISMIC_PROJECTION_STRIDE_0 +
+                                            channel) * Act::bytes;
+        seismic_cp_async_16(inputs + input * PITCH + byte, source + byte);
+    }
+    __device__ __forceinline__ void fragment(const Lane &lane, int count, int first, int row, float (&out)[4]) const {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float taps[C + 1];
+#pragma unroll
+            for (int tap = 0; tap <= C; ++tap)
+                taps[tap] = element::at<Act>(inputs + (first + tap) * PITCH, row + 8 * half);
+#pragma unroll
+            for (int next = 0; next < 2; ++next) {
+                float sum = lane.weights[half][C - 1] * taps[next + C - 1];
+#pragma unroll
+                for (int tap = 0; tap < C - 1; ++tap) sum = __fmaf_rn(lane.weights[half][tap], taps[next + tap], sum);
+                out[2 * half + next] =
+                    first + next < count ? element::F16::round(sum / (1.0f + expf(-sum))) : 0.0f;
+            }
+        }
+    }
+};
+
 // One piece's operands in shared memory: the form's operand rows (row pitch
-// padded by 8 halfs so ldmatrix rows fall in distinct banks), the block's v
-// columns [16][ROWS], Tb and D [16][16] f16, and the form's gates.
+// padded by 8 halfs so ldmatrix rows fall in distinct banks), the block's v,
+// Tb and D [16][16] f16, and the form's gates.
 template <class Form, unsigned ROWS>
 struct Stage {
     static constexpr int QK_PITCH = Form::OPERAND_WIDTH + 8;
-    static constexpr int V_PITCH = ROWS + 8;
     u16 qk[PIECE * QK_PITCH];
-    u16 v[PIECE * V_PITCH];
+    StagedV<ROWS, Form::RECORDS_V> v;
     u16 td[2 * PIECE * PIECE];
     float gates[Form::GATES];
 };
 
 template <class Form, unsigned ROWS>
-__device__ __forceinline__ void stage_piece(Stage<Form, ROWS> &stage, u8 *pieces, int piece, int key_head,
-                                            int head, int row0) {
+__device__ __forceinline__ void stage_piece(const recurrent::Inputs &in, const recurrent::Slot &slot,
+                                            Stage<Form, ROWS> &stage, u8 *pieces, int first_piece, int local_piece,
+                                            int key_head, int head, int row0) {
     constexpr int OPERAND_WIDTH = Form::OPERAND_WIDTH;
     constexpr int QK_PITCH = Stage<Form, ROWS>::QK_PITCH;
-    constexpr int V_PITCH = Stage<Form, ROWS>::V_PITCH;
     constexpr int SCAN_THREADS = ROWS * 2;
-    const u8 *qk = Form::operands(pieces, piece, key_head, head);
-    const u8 *rec_bytes = Form::record(pieces, piece, head);
+    const u8 *qk = Form::operands(pieces, first_piece + local_piece, key_head, head);
+    const u8 *rec_bytes = Form::record(pieces, first_piece + local_piece, head);
     constexpr int QK_CHUNKS = PIECE * OPERAND_WIDTH * 2 / 16;
-    constexpr int V_CHUNKS = PIECE * ROWS * 2 / 16;
+    constexpr int V_CHUNKS = StagedV<ROWS, Form::RECORDS_V>::CHUNKS;
     constexpr int TD_CHUNKS = 2 * PIECE * PIECE * 2 / 16;
     constexpr int GATE_CHUNKS = Form::GATES * 4 / 16;
     for (int index = threadIdx.x; index < QK_CHUNKS + V_CHUNKS + TD_CHUNKS + GATE_CHUNKS;
@@ -726,14 +808,10 @@ __device__ __forceinline__ void stage_piece(Stage<Form, ROWS> &stage, u8 *pieces
             const int c = 8 * (index % (OPERAND_WIDTH / 8));
             seismic_cp_async_16(stage.qk + t * QK_PITCH + c, qk + (t * OPERAND_WIDTH + c) * 2);
         } else if (index < QK_CHUNKS + V_CHUNKS) {
-            const int local = index - QK_CHUNKS;
-            const int t = local / (ROWS / 8);
-            const int c = 8 * (local % (ROWS / 8));
-            seismic_cp_async_16(stage.v + t * V_PITCH + c,
-                                rec_bytes + RECORD_V + (static_cast<u64>(t) * W + row0 + c) * 2);
+            stage.v.load(in, slot, local_piece, head, row0, rec_bytes, index - QK_CHUNKS);
         } else if (index < QK_CHUNKS + V_CHUNKS + TD_CHUNKS) {
             const int local = index - QK_CHUNKS - V_CHUNKS;
-            seismic_cp_async_16(stage.td + 8 * local, rec_bytes + RECORD_TB + 16 * local);
+            seismic_cp_async_16(stage.td + 8 * local, rec_bytes + RECORD_TB<Form::RECORDS_V> + 16 * local);
         } else {
             const int local = index - QK_CHUNKS - V_CHUNKS - TD_CHUNKS;
             seismic_cp_async_16(stage.gates + 4 * local, rec_bytes + Form::RECORD_GATES + 16 * local);
@@ -747,9 +825,8 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
     using Form = Decay<Rule>;
     using Staged = Stage<Form, ROWS>;
     constexpr int QK_PITCH = Staged::QK_PITCH;
-    constexpr int V_PITCH = Staged::V_PITCH;
     static_assert(ROWS % 16 == 0 && W % ROWS == 0, "chunk scan geometry");
-    static_assert(sizeof(Staged) == Form::STAGE_BYTES + 32 * ROWS, "the declaration's shared_bytes");
+    static_assert(sizeof(Staged) == Form::stage_bytes(ROWS), "the declaration's shared_bytes");
     static_assert(sizeof(recurrent::SequentialShared<ROWS, Rule::DECAYS>) <= STAGES * sizeof(Staged),
                   "the sequential advance fits the stage ring");
     const recurrent::Inputs &base = Rule::base(in);
@@ -832,10 +909,12 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         reinterpret_cast<float (*)[17]>(scan_shared + STAGES * sizeof(Staged)) + 16 * warp;
     const int count = recurrent::pieces_before<PIECE>(slot);
     const int first = first_piece(base, slot_index);
+    const typename StagedV<ROWS, Form::RECORDS_V>::Lane v_lane(base, head, warp_row + g);
     // One commit group per piece slot, empty past the last piece.
 #pragma unroll
     for (int ahead = 0; ahead < STAGES - 1; ++ahead) {
-        if (ahead < count) stage_piece<Form, ROWS>(stages[ahead], pieces, first + ahead, key_head, head, row0);
+        if (ahead < count)
+            stage_piece<Form, ROWS>(base, slot, stages[ahead], pieces, first, ahead, key_head, head, row0);
         seismic_cp_async_commit();
     }
     for (int local = 0; local < count; ++local) {
@@ -843,7 +922,7 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         const Staged &stage = stages[local % STAGES];
         const int ahead = local + STAGES - 1;
         if (ahead < count)
-            stage_piece<Form, ROWS>(stages[ahead % STAGES], pieces, first + ahead, key_head, head, row0);
+            stage_piece<Form, ROWS>(base, slot, stages[ahead % STAGES], pieces, first, ahead, key_head, head, row0);
         seismic_cp_async_commit();
         seismic_cp_async_wait<STAGES - 1>();
         __syncthreads();
@@ -894,12 +973,12 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         const int local_row = 16 * warp + g;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
+            float v[4];
+            stage.v.fragment(v_lane, piece.count, 8 * j + 2 * t4, local_row, v);
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int t = 8 * j + 2 * t4 + (e & 1);
-                const int r = local_row + 8 * (e / 2);
-                const float v = seismic_f16_to_f32(stage.v[t * V_PITCH + r]);
-                removed[j][e] = v - removed[j][e] * Form::gamma(stage.gates, t);
+                removed[j][e] = v[e] - removed[j][e] * Form::gamma(stage.gates, t);
                 output[j][e] *= Form::gamma(stage.gates, t);
             }
         }

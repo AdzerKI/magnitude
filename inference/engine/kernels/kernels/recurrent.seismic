@@ -657,9 +657,10 @@ native gated_delta_chunk for metal from "metal/gated_delta_chunk.metal":
         threads_per_threadgroup (32, 1, 1)
 
 # CUDA: pieces of CUDA_CHUNK_PIECE rows. `prepare` (per piece and key head)
-# convolves the piece's q, k and v rows once and forms, per value head, the
+# convolves the piece's q and k rows once and forms, per value head, the
 # decayed K K^T system's inverse and Q K^T; the scan (per ROWS state rows,
-# value head, slot) keeps the state in tensor-core accumulators and applies
+# value head, slot) keeps the state in tensor-core accumulators, convolves
+# its v channels and applies
 # the slot's pieces in order on f16 m16n8k16 operands (state and key as high
 # + low pairs). Slots of at most SEQUENTIAL_ROWS rows have no pieces, and the
 # rows after a stop row none either: they advance row-sequentially in the
@@ -669,17 +670,17 @@ native gated_delta_chunk for metal from "metal/gated_delta_chunk.metal":
 # systems are built in its scan.)
 native gated_delta_chunk for cuda from "cuda/gated_delta_chunk.cu":
     static (NK, NV, W, C)
-    where W % 32 == 0 and W <= 256 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and NV % 4 == 0 and 3 * (96 * W + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group
-    scratch pieces bytes ((ceil_div(M, CUDA_CHUNK_PIECE) + B) * (NK * 96 * W + NV * (32 * W + 1168)))
+    where W % 32 == 0 and W <= 256 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and NV % 4 == 0 and 3 * (96 * W + 4 * (CUDA_CHUNK_PIECE + C - 1) * (ROWS + 4) + 1424) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group
+    scratch pieces bytes ((ceil_div(M, CUDA_CHUNK_PIECE) + B) * (NK * 96 * W + NV * 1168))
     scratch mixed bytes (M * NV * W * 4)
     launch gated_delta_chunk_prepare:
         threadgroups (ceil_div(M, CUDA_CHUNK_PIECE) + B, NK, 1)
         threads_per_threadgroup (256, 1, 1)
     launch gated_delta_chunk_scan:
-        params (ROWS in [32, 64, 128] default greatest where W % ROWS == 0 and 3 * (96 * W + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group and (NV * (W / ROWS) >= device.units or ROWS == 32))
+        params (ROWS in [32, 64, 128] default greatest where W % ROWS == 0 and 3 * (96 * W + 4 * (CUDA_CHUNK_PIECE + C - 1) * (ROWS + 4) + 1424) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group and (NV * (W / ROWS) >= device.units or ROWS == 32))
         threadgroups (W / ROWS, NV, B)
         threads_per_threadgroup (2 * ROWS, 1, 1)
-        shared_bytes (3 * (96 * W + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4)
+        shared_bytes (3 * (96 * W + 4 * (CUDA_CHUNK_PIECE + C - 1) * (ROWS + 4) + 1424) + ROWS / 16 * 16 * 17 * 4)
     launch gated_delta_chunk_gate:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
