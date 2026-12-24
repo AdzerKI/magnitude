@@ -239,6 +239,68 @@ template <class E> void measured(const Rows& r) {
     for (void* p : {(void*) a, (void*) b, (void*) c, (void*) staged, (void*) fused_staged, (void*) inverse, (void*) logits, (void*) out, (void*) sink}) CK(cudaFree(p));
 }
 
+__global__ void flush(const uint4* cold, u32* out) {
+    u32 sum = 0;
+    for (u64 i = (u64) blockIdx.x * blockDim.x + threadIdx.x; i < (128ull << 20) / 16; i += (u64) gridDim.x * blockDim.x) {
+        const uint4 v = cold[i];
+        sum ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (sum == 0x5a5a1234u) out[0] = sum;
+}
+
+template <class F> double after_flush(const uint4* cold, u32* sink, F pass) {
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+    std::vector<double> took;
+    for (int r = 0; r < 60; ++r) {
+        flush<<<4096, 256>>>(cold, sink);
+        CK(cudaEventRecord(a));
+        pass();
+        CK(cudaEventRecord(b));
+        CK(cudaEventSynchronize(b));
+        float ms;
+        CK(cudaEventElapsedTime(&ms, a, b));
+        took.push_back(ms * 1000.0);
+    }
+    std::sort(took.begin(), took.end());
+    return took[took.size() / 2];
+}
+
+template <class E> void striped(const Rows& r, bool in_place) {
+    typedef typename E::T T;
+    const size_t n = (size_t) r.m * D;
+    T *a = streams<E>(r), *b = in_place ? a : zeroed<T>(n);
+    u16* staged = zeroed<u16>(n);
+    float *inverse = zeroed<float>(r.m * S), *logits = zeroed<float>(r.m * S), *out = zeroed<float>((size_t) r.m * H);
+    u32* sink = zeroed<u32>(1);
+    uint4* cold = zeroed<uint4>((128ull << 20) / 16);
+    std::printf("%5d rows %-4s %s, cold:", r.m, E::NAME, in_place ? "in place" : "apart   ");
+    for (int rows = r.m; rows >= 128; rows /= 2) {
+        const auto pass = [&](bool fuse) {
+            for (int at = 0; at < r.m; at += rows) {
+                const T* old = a + (size_t) at * D;
+                T* x = b + (size_t) at * D;
+                const u16* y = r.y + (size_t) at * H;
+                const float* by = r.inject + at * S;
+                float* inv = inverse + at * S;
+                if (fuse) {
+                    fused<E, false><<<rows, S * GROUPS>>>(x, y, by, r.norm, r.weights, staged, inv, logits);
+                } else {
+                    join<E><<<rows, 256>>>(old, y, by, x);
+                    stage<E><<<rows * S, GROUPS>>>(x, r.norm, staged, inv);
+                }
+                drain<<<rows, 256>>>((const uint4*) staged, sink);
+                collapse<E><<<rows, GROUPS>>>(x, r.norm, inv, out + (size_t) at * H);
+            }
+        };
+        std::printf(" %d: %6.1f", rows, after_flush(cold, sink, [&] { pass(false); }));
+        if (in_place) std::printf(" fused %6.1f", after_flush(cold, sink, [&] { pass(true); }));
+    }
+    std::printf(" us\n");
+    if (!in_place) CK(cudaFree(b));
+    for (void* p : {(void*) a, (void*) staged, (void*) inverse, (void*) logits, (void*) out, (void*) sink, (void*) cold}) CK(cudaFree(p));
+}
+
 int main() {
     std::mt19937 rng(7);
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -252,5 +314,6 @@ int main() {
         for (auto& v : weights) v = host_bf(0.01f * normal(rng));
         const Rows r{m, uploaded(y), uploaded(inject), uploaded(norm), uploaded(weights), x};
         for (int pass = 0; pass < 2; ++pass) { measured<F32>(r); measured<BF16>(r); }
+        if (m == 1024) for (bool in_place : {false, true}) { striped<F32>(r, in_place); striped<BF16>(r, in_place); }
     }
 }
