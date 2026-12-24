@@ -151,6 +151,7 @@ __device__ __forceinline__ void split_tiles(const float (&left)[4], const float 
 
 // Pieces in flight: the scan computes one while the next STAGES - 1 load.
 constexpr int STAGES = 3;
+static_assert(STAGES >= 2, "a stage loads while another computes");
 
 // Eight consecutive elements of E from F32, with 16-byte stores.
 template <class E>
@@ -921,11 +922,11 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         const recurrent::Piece piece = recurrent::piece_of<PIECE>(slot, local);
         const Staged &stage = stages[local % STAGES];
         const int ahead = local + STAGES - 1;
+        seismic_cp_async_wait<STAGES - 2>();
+        __syncthreads();
         if (ahead < count)
             stage_piece<Form, ROWS>(base, slot, stages[ahead % STAGES], pieces, first, ahead, key_head, head, row0);
         seismic_cp_async_commit();
-        seismic_cp_async_wait<STAGES - 1>();
-        __syncthreads();
         const u16 *queries = stage.qk + Form::QUERIES;
         const u16 *keys = stage.qk + Form::KEYS;
         const u16 *keys_low = stage.qk + Form::KEYS_LOW;
@@ -1048,7 +1049,6 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
             seismic_mma_m16n8k16_f16(state[2 * pair], wa, l0);
             seismic_mma_m16n8k16_f16(state[2 * pair + 1], wa, l1);
         }
-        __syncthreads();
     }
     if (count > 0) publish();
     // The rows after the stop row advance row-sequentially from the published
