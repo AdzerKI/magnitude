@@ -807,6 +807,8 @@ pub(super) struct Read {
     /// Instant `peak_wired_rise` was last raised or refreshed by a non-zero
     /// `wired_rise` or active shrink.
     peak_wired_rise_at: Instant,
+    peak_state: u64,
+    peak_state_at: Instant,
     /// The wired ceiling's grant: the limit less others' wired bytes and
     /// `Ceiling::execution_reserve()`; none where no ceiling bounds the store.
     pub(super) grant: Option<u64>,
@@ -876,6 +878,7 @@ pub struct Estimate {
     releasing: u64,
     /// Of it, what was shed to a shortage: held by no claim.
     shed: u64,
+    state_beside_slot: u64,
     cache_of: [u64; CacheKind::ALL.len()],
     /// Of the spare cache, the records pool's free granules: the only spare
     /// the bank's slots grow into, each pool holding its own class
@@ -1311,6 +1314,10 @@ impl Estimate {
     /// cannot survive the next pulse.
     pub fn peak_guarantee(&self) -> u64 {
         self.read.peak_rise
+    }
+
+    pub fn state_returning(&self) -> u64 {
+        self.read.peak_state.saturating_sub(self.state_beside_slot)
     }
 
     /// What the process holds past the budget less the guarantee: the
@@ -1949,7 +1956,8 @@ impl Estimate {
         let incremental = self
             .read
             .max_block_left
-            .map_or(incremental, |max_block| incremental.min(max_block));
+            .map_or(incremental, |max_block| incremental.min(max_block))
+            .saturating_sub(self.state_returning());
         let room = bank.saturating_add(incremental);
         self.gate_growth(room)
     }
@@ -2338,6 +2346,7 @@ impl Estimate {
             let rise = self.read.rise.max(self.read.peak_rise);
             let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
             self.room_for_growth_after_release(rise, wired_rise, released_committed, reclaimed_cache)
+                .saturating_sub(self.state_returning())
         };
         total.saturating_sub(held)
     }
@@ -2445,11 +2454,12 @@ impl Estimate {
     /// (at least instantaneous `rise` / `wired_rise`) so transient
     /// `guarantee == 0` dips between recurring multi-slot OS UMA pulses do not
     /// grow slots that cannot survive the next pulse, while genuine exogenous
-    /// releases still regrow immediately.
+    /// releases still regrow immediately; and what a closed request's state
+    /// freed ([`Self::state_returning`]), which the next request takes back.
     pub fn grow_room(&self) -> u64 {
         let rise = self.read.rise.max(self.read.peak_rise);
         let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
-        self.gate_growth(self.room_for_growth(rise, wired_rise))
+        self.gate_growth(self.room_for_growth(rise, wired_rise).saturating_sub(self.state_returning()))
     }
 }
 
@@ -2475,6 +2485,7 @@ impl State {
             wired: self.wired,
             releasing: self.releasing,
             shed: self.releasing - self.taken,
+            state_beside_slot: self.state_beside_slot(),
             cache_of: self.cache_of,
             bank_spare: self.spare_of(super::state::PoolKey::Records(rank)),
             bank_value: self.bank_value(),
@@ -2847,6 +2858,17 @@ impl State {
             peak_half_life,
             decay_floor,
         );
+        let (peak_state, peak_state_at) = update_peak(
+            prev_read.map(|before| (before.peak_state, before.peak_state_at, before.at.at())),
+            self.state_high,
+            now,
+            settled,
+            active_shrink,
+            peak_hold,
+            peak_half_life,
+            decay_floor,
+        );
+        self.state_high = self.state_beside_slot();
         let read = Read {
             at,
             capacity: reading.capacity(),
@@ -2872,6 +2894,8 @@ impl State {
             wired_rise,
             peak_wired_rise,
             peak_wired_rise_at,
+            peak_state,
+            peak_state_at,
             grant,
             live_gpu_budget: matches!(reading.grant(), Some(HostGrant::Budget { .. })),
             max_block_left: reading.max_block_left(),

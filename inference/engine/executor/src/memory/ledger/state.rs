@@ -136,6 +136,7 @@ pub(super) struct State {
     /// shortage, held by no entry and allocated still, so it is not free
     /// ([`Estimate::free`]).
     pub(super) taken: u64,
+    pub(super) state_high: u64,
     /// The shortest interval between two readings across which others'
     /// memory moved ([`Ledger::others_interval`]).
     pub(super) others_interval: Option<Duration>,
@@ -797,6 +798,12 @@ impl State {
             .map(|entry| entry.value)
             .min()
             .unwrap_or(Value::NONE)
+    }
+
+    pub(super) fn state_beside_slot(&self) -> u64 {
+        let held: u64 = self.state_of.values().sum();
+        let drawn: u64 = self.lent.values().map(|(_, drawn, _)| drawn).sum();
+        held.saturating_sub(drawn)
     }
 
     /// Add `bytes` to the totals of `holding` (with `recurrent` of them in

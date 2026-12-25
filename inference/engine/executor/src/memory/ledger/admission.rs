@@ -1497,6 +1497,7 @@ impl Ledger {
                 lent.1 += drawn;
                 lent.2 += drawn_rec;
             }
+            state.state_high = state.state_high.max(state.state_beside_slot());
             ReclaimStep::Done(Ok(id))
         })
     }
