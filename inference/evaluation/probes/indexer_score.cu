@@ -192,54 +192,79 @@ __global__ void __launch_bounds__(256) tensor(Args p) {
     }
 }
 
-__global__ void __launch_bounds__(128) fma_chains(Args p) {
-    extern __shared__ __align__(16) char smem[];
-    constexpr int ROWS = 16, QS = H * W + 4;
-    float* q = reinterpret_cast<float*>(smem);
-    float* keys = q + ROWS * QS;
-    const int t = threadIdx.x, row0 = blockIdx.y * ROWS, stages = (p.N + KEYS - 1) / KEYS;
-    if ((int) blockIdx.x >= stages) return;
-    for (int e = t; e < ROWS * H * W / 4; e += 128) {
-        const int row = e / (H * W / 4), col = e % (H * W / 4);
-        reinterpret_cast<float4*>(q + row * QS)[col] = reinterpret_cast<const float4*>(p.q + (size_t) min(row0 + row, p.M - 1) * H * W)[col];
+template <int I, int J, int ROWS, int STAGE, int BUFS>
+struct Chains {
+    static constexpr int ROW_GROUPS = ROWS / I, KEY_GROUPS = STAGE / J, T = ROW_GROUPS * KEY_GROUPS;
+    static constexpr int QS = H * W + 4, KEY_WORDS = STAGE * KSF, BYTES = (ROWS * QS + BUFS * KEY_WORDS) * 4;
+    static constexpr int PF = STAGE * W / 4 / T;
+    __device__ __forceinline__ static int row_slot(int row) { return row / I + row % I * ROW_GROUPS; }
+    __device__ __forceinline__ static int key_slot(int key) { return key / J + key % J * KEY_GROUPS; }
+    __device__ __forceinline__ static void load(const Args& p, int stage, int t, float4 (&ahead)[PF]) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * T + t, row = stage * STAGE + e / (W / 4);
+            ahead[i] = row < p.N ? __ldg(reinterpret_cast<const float4*>(p.k + (size_t) row * W) + e % (W / 4)) : make_float4(0, 0, 0, 0);
+        }
     }
-    KeyStage<128, float, PutF> next;
-    next.load(p, blockIdx.x, t);
-    next.store(keys, t);
+    __device__ __forceinline__ static void store(float* buf, int t, const float4 (&ahead)[PF]) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) { const int e = i * T + t; PutF::put(buf, key_slot(e / (W / 4)), e % (W / 4) * 4, ahead[i]); }
+    }
+};
+
+template <int I, int J, int ROWS, int STAGE, int BUFS>
+__global__ void __launch_bounds__(ROWS / I * (STAGE / J)) fma_chains(Args p) {
+    typedef Chains<I, J, ROWS, STAGE, BUFS> C;
+    extern __shared__ __align__(16) char smem[];
+    float* q = reinterpret_cast<float*>(smem);
+    float* keys = q + ROWS * C::QS;
+    const int t = threadIdx.x, row0 = blockIdx.y * ROWS, stages = (p.N + STAGE - 1) / STAGE;
+    if ((int) blockIdx.x >= stages) return;
+    for (int e = t; e < ROWS * H * W / 4; e += C::T) {
+        const int row = e / (H * W / 4), col = e % (H * W / 4);
+        reinterpret_cast<float4*>(q + C::row_slot(row) * C::QS)[col] = reinterpret_cast<const float4*>(p.q + (size_t) min(row0 + row, p.M - 1) * H * W)[col];
+    }
+    float4 ahead[C::PF];
+    C::load(p, blockIdx.x, t, ahead);
+    C::store(keys, t, ahead);
     __syncthreads();
-    const int own_rows = t % 8 * 2, own_keys = t / 8 * 2;
+    const int rows = t % C::ROW_GROUPS, group = t / C::ROW_GROUPS;
     int buf = 0;
     for (int stage = blockIdx.x; stage < stages; stage += p.stride) {
         const bool more = stage + p.stride < stages;
-        if (more) next.load(p, stage + p.stride, t);
-        float dot[2 * H][2];
+        if (more) C::load(p, stage + p.stride, t, ahead);
+        const float* held = keys + buf * C::KEY_WORDS;
+        float dot[I * H][J];
 #pragma unroll
-        for (int i = 0; i < 2 * H; ++i) dot[i][0] = dot[i][1] = 0;
+        for (int i = 0; i < I * H; ++i)
+#pragma unroll
+            for (int j = 0; j < J; ++j) dot[i][j] = 0;
 #pragma unroll 4
         for (int col = 0; col < W; col += 4) {
-            float4 k[2];
+            float4 k[J];
 #pragma unroll
-            for (int j = 0; j < 2; ++j) k[j] = *reinterpret_cast<const float4*>(keys + (buf * KEYS + own_keys + j) * KSF + col);
+            for (int j = 0; j < J; ++j) k[j] = *reinterpret_cast<const float4*>(held + (group + j * C::KEY_GROUPS) * KSF + col);
 #pragma unroll
-            for (int i = 0; i < 2 * H; ++i) {
-                const float4 a = *reinterpret_cast<const float4*>(q + (own_rows + i / H) * QS + i % H * W + col);
+            for (int i = 0; i < I * H; ++i) {
+                const float4 a = *reinterpret_cast<const float4*>(q + (rows + i / H * C::ROW_GROUPS) * C::QS + i % H * W + col);
 #pragma unroll
-                for (int j = 0; j < 2; ++j) dot[i][j] = __fmaf_rn(a.w, k[j].w, __fmaf_rn(a.z, k[j].z, __fmaf_rn(a.y, k[j].y, __fmaf_rn(a.x, k[j].x, dot[i][j]))));
+                for (int j = 0; j < J; ++j) dot[i][j] = __fmaf_rn(a.w, k[j].w, __fmaf_rn(a.z, k[j].z, __fmaf_rn(a.y, k[j].y, __fmaf_rn(a.x, k[j].x, dot[i][j]))));
             }
         }
-        if (more) next.store(keys + (1 - buf) * KEYS * KSF, t);
+        if constexpr (BUFS == 1) __syncthreads();
+        if (more) C::store(keys + (BUFS - 1 - buf) * C::KEY_WORDS, t, ahead);
 #pragma unroll
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < I; ++i)
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < J; ++j) {
                 float sum = 0;
 #pragma unroll
                 for (int h = 0; h < H; ++h) sum += fmaxf(dot[i * H + h][j], 0.f);
-                const int r = row0 + own_rows + i, at = stage * KEYS + own_keys + j;
+                const int r = row0 + rows * I + i, at = stage * STAGE + group * J + j;
                 if (r < p.M && at < p.N) p.out[(size_t) r * p.N + at] = sum;
             }
         __syncthreads();
-        buf ^= 1;
+        buf = BUFS - 1 - buf;
     }
 }
 
@@ -278,13 +303,13 @@ void timed(const char* name, Case at, Launch launch) {
         std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(both));
         moved += PICKS - (long) both.size(); picks += PICKS;
     }
-    std::printf("  %-32s %8.1f us median %8.1f us best  error %.1e of the terms, %ld of %ld picks moved\n", name, spent[20] * 1000, spent[0] * 1000, worst, moved, picks);
+    std::printf("  %-40s %8.1f us median %8.1f us best  error %.1e of the terms, %ld of %ld picks moved\n", name, spent[20] * 1000, spent[0] * 1000, worst, moved, picks);
     std::fflush(stdout);
 }
 
 template <class Launch>
-void striped(const char* name, Case at, int rows, Launch launch) {
-    const int tiles = (at.p.M + rows - 1) / rows, stages = (at.p.N + KEYS - 1) / KEYS;
+void striped(const char* name, Case at, int rows, int keys, Launch launch) {
+    const int tiles = (at.p.M + rows - 1) / rows, stages = (at.p.N + keys - 1) / keys;
     int before = 0;
     for (const int blocks : {1, 2, 4, 16}) {
         at.p.stride = std::max(1, std::min((blocks * at.sms + tiles - 1) / tiles, stages / 4));
@@ -299,7 +324,15 @@ template <Form F>
 void tensored(const char* name, Case at) {
     const int bytes = 2 * KEYS * Values<F>::STRIDE * sizeof(typename Values<F>::V);
     CK(cudaFuncSetAttribute(tensor<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    striped(name, at, 32, [&](Args p, dim3 grid) { tensor<F><<<grid, 256, bytes>>>(p); });
+    striped(name, at, 32, KEYS, [&](Args p, dim3 grid) { tensor<F><<<grid, 256, bytes>>>(p); });
+}
+
+template <int I, int J, int ROWS, int STAGE, int BUFS>
+void chained(Case at) {
+    typedef Chains<I, J, ROWS, STAGE, BUFS> C;
+    CK(cudaFuncSetAttribute(fma_chains<I, J, ROWS, STAGE, BUFS>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::BYTES));
+    char name[48]; std::snprintf(name, sizeof name, "F32 %dx%d of %dx%d, %d stages", I, J, ROWS, STAGE, BUFS);
+    striped(name, at, ROWS, STAGE, [&](Args p, dim3 grid) { fma_chains<I, J, ROWS, STAGE, BUFS><<<grid, C::T, C::BYTES>>>(p); });
 }
 
 int main() {
@@ -329,9 +362,12 @@ int main() {
         tensored<BF16_LANE_HEADS>("BF16, heads over lanes", at);
         tensored<BF16_HEAD_PRODUCTS>("BF16, a product a head", at);
         tensored<TF32_LANE_HEADS>("three TF32, heads over lanes", at);
-        const int bytes = (16 * (H * W + 4) + 2 * KEYS * KSF) * 4;
-        CK(cudaFuncSetAttribute(fma_chains, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        striped("F32 chains", at, 16, [&](Args p, dim3 grid) { fma_chains<<<grid, 128, bytes>>>(p); });
+        chained<2, 2, 16, 32, 2>(at);
+        chained<2, 4, 16, 64, 2>(at);
+        chained<2, 4, 32, 32, 2>(at);
+        chained<1, 8, 16, 64, 2>(at);
+        chained<2, 8, 32, 64, 1>(at);
+        chained<4, 4, 32, 64, 1>(at);
         CK(cudaFree(dq)); CK(cudaFree(dk)); CK(cudaFree(out));
     }
     return 0;
