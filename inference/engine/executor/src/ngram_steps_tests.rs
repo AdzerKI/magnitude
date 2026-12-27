@@ -3539,6 +3539,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
                         &device,
                         seismic::Contract::DeviceOnly,
                         bank.granules(),
+                        bank.blocks(),
                     )
                     .unwrap();
                 crate::LoadPools {

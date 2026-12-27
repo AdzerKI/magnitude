@@ -75,6 +75,7 @@ impl LoadPools {
             device,
             plan.bank_contract(),
             plan.granules(),
+            plan.blocks(),
         )?;
         let host = plan
             .tiered()
@@ -84,6 +85,7 @@ impl LoadPools {
                     device,
                     plan.lent_contract(BankTier::Host),
                     plan.granules(),
+                    plan.blocks(),
                 )
             })
             .transpose()?;

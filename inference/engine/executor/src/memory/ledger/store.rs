@@ -783,7 +783,21 @@ impl DeviceLedgers {
         class: PoolClass,
         granule: u64,
     ) -> Result<seismic::Pool, OpenPoolError> {
-        let mut pools = self.open_pools_at(reading, device, contract, class, &[granule], device.native_allocations())?;
+        self.open_pool_sized_at(reading, device, contract, class, granule, device.native_allocations())
+    }
+
+    fn open_pool_sized_at(
+        &self,
+        reading: Option<&DeviceReading>,
+        device: &seismic::Device,
+        contract: seismic::Contract,
+        class: PoolClass,
+        granule: u64,
+        allocations: seismic::NativeAllocations,
+    ) -> Result<seismic::Pool, OpenPoolError> {
+        let block = seismic::block_bytes(seismic::BlockSizing { granule, allocations })
+            .map_err(|error| OpenPoolError::Internal(format!("the {contract:?} store's {class:?} pool blocks: {error:?}")))?;
+        let mut pools = self.open_pools_at(reading, device, contract, class, &[granule], &[block])?;
         Ok(pools.pop().expect("one granule opens one pool"))
     }
 
@@ -796,10 +810,7 @@ impl DeviceLedgers {
         granule: u64,
         allocations: seismic::NativeAllocations,
     ) -> Result<seismic::Pool, String> {
-        let mut pools = self
-            .open_pools_at(None, device, contract, class, &[granule], allocations)
-            .map_err(|error| error.to_string())?;
-        Ok(pools.pop().expect("one granule opens one pool"))
+        self.open_pool_sized_at(None, device, contract, class, granule, allocations).map_err(|error| error.to_string())
     }
 
     /// Open the load's state granule pool(s): `history_pool` under
@@ -817,36 +828,16 @@ impl DeviceLedgers {
         history_granule: u64,
         recurrent_granule: Option<u64>,
     ) -> Result<(seismic::Pool, Option<seismic::Pool>), OpenPoolError> {
-        let allocations = device.native_allocations();
-        let mut history_pools = self.open_pools_at(
-            reading,
-            device,
-            contract,
-            PoolClass::HistoryState,
-            &[history_granule],
-            allocations,
-        )?;
-        let history = history_pools.pop().expect("history pool");
-        let recurrent = match recurrent_granule {
-            Some(granule) => {
-                let mut recurrent_pools = self.open_pools_at(
-                    reading,
-                    device,
-                    contract,
-                    PoolClass::RecurrentState,
-                    &[granule],
-                    allocations,
-                )?;
-                Some(recurrent_pools.pop().expect("recurrent pool"))
-            }
-            None => None,
-        };
+        let history = self.open_pool_at(reading, device, contract, PoolClass::HistoryState, history_granule)?;
+        let recurrent = recurrent_granule
+            .map(|granule| self.open_pool_at(reading, device, contract, PoolClass::RecurrentState, granule))
+            .transpose()?;
         Ok((history, recurrent))
     }
 
     /// Open the load's expert-bank records granule pool(s) under
     /// [`PoolClass::Records`]: one pool per distinct group granule in
-    /// `granules` (1 for uniform models), sized with `device.native_allocations()`
+    /// `granules` (1 for uniform models), of the `blocks` its plan charges
     /// (matching both VRAM allocation granularity and Linux 2 MiB large-page
     /// host registration granularity so linked host tiers pack multiple
     /// records per `cuMemHostRegister` block). All pools share the one
@@ -858,13 +849,14 @@ impl DeviceLedgers {
         device: &seismic::Device,
         contract: seismic::Contract,
         granules: &[u64],
+        blocks: &[seismic::BlockSize],
     ) -> Result<Vec<seismic::Pool>, OpenPoolError> {
         let class = self.of_contract(device, contract).records_class();
-        self.open_pools_at(reading, device, contract, class, granules, device.native_allocations())
+        self.open_pools_at(reading, device, contract, class, granules, blocks)
     }
 
     /// Open one or more granule pools of `class` in the store `device` places
-    /// `contract` in, one per granule in `granules`, sized with `allocations`:
+    /// `contract` in, one per granule in `granules`, of its block in `blocks`:
     /// all pools share one `PoolClass` ledger entry and one composite
     /// [`PoolReclaimer`], while each claims its own
     /// `CommittedKind::Absent(class)` granule.
@@ -875,16 +867,10 @@ impl DeviceLedgers {
         contract: seismic::Contract,
         class: PoolClass,
         granules: &[u64],
-        allocations: seismic::NativeAllocations,
+        blocks: &[seismic::BlockSize],
     ) -> Result<Vec<seismic::Pool>, OpenPoolError> {
         assert!(!granules.is_empty(), "invariant violated: open_pools_at called with no granules");
-        let blocks = granules
-            .iter()
-            .map(|&granule| {
-                seismic::block_bytes(seismic::BlockSizing { granule, allocations })
-                    .map_err(|error| OpenPoolError::Internal(format!("the {contract:?} store's {class:?} pool blocks: {error:?}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(granules.len(), blocks.len(), "invariant violated: a pool's granule without its block");
         let ledger = self.of_contract(device, contract);
         let held = self
             .judged(reading)
@@ -892,7 +878,7 @@ impl DeviceLedgers {
             .find_map(|(candidate, estimate)| Arc::ptr_eq(&candidate.store, &ledger.store).then_some(estimate))
             .flatten();
         let mut absents = Vec::with_capacity(blocks.len());
-        for block in &blocks {
+        for block in blocks {
             let absent = self
                 .changes()
                 .change(|keeping| ledger.claim_at(&keeping.claims(), held, CommittedKind::Absent(class), block.absent))

@@ -655,6 +655,19 @@ mod tests {
         assert!(matches!(err, crate::memory::ledger::OpenPoolError::Short { .. }), "shortage reports typed Short, got: {err}");
     }
 
+    #[test]
+    fn a_records_pool_allocates_the_block_its_plan_charges() {
+        let (catalog, device) = cpu();
+        let granule = 3 * MIB;
+        let block = seismic::BlockSize { bytes: 5 * granule, held: 5 * granule, absent: granule };
+        let reader = DeviceReader::open(Rc::new(Room::new(&catalog, &device, 64 * MIB, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
+        let pools = ledgers
+            .open_records_pools_at(Some(&reading), &device, seismic::Contract::DeviceOnly, &[granule], &[block])
+            .expect("records pools open");
+        assert_eq!(pools[0].block_bytes(), block.bytes);
+    }
+
     /// An import's upload window (`CommittedKind::Upload`) is a reusable peak
     /// reservation across batches: freeing one batch's workspace must keep
     /// the window's committed bytes intact so a later batch allocates inside
