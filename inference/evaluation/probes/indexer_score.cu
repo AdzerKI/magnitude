@@ -62,7 +62,7 @@ __global__ void engine_narrow(Args p) {
     }
 }
 
-enum Form { BF16_LANE_HEADS, BF16_HEAD_PRODUCTS, TF32_LANE_HEADS };
+enum Form { BF16_LANE_HEADS, BF16_HEAD_PRODUCTS, TF32_LANE_HEADS, BF16_PARTS };
 
 constexpr int KSB = W + 8, KSF = W + 4;
 struct PutBf { static __device__ __forceinline__ void put(uint16_t* b, int row, int c, float4 v) { *reinterpret_cast<uint2*>(b + row * KSB + c) = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w)); } };
@@ -71,6 +71,16 @@ struct PutF { static __device__ __forceinline__ void put(float* b, int row, int 
 template <Form F>
 struct Values { typedef uint16_t V; typedef PutBf Put; static constexpr int STRIDE = KSB; };
 template <> struct Values<TF32_LANE_HEADS> { typedef float V; typedef PutF Put; static constexpr int STRIDE = KSF; };
+
+__device__ __forceinline__ u32 left2(float lo, float hi, u32 held) { return bf2(lo - __uint_as_float(held << 16), hi - __uint_as_float(held & 0xffff0000u)); }
+struct PutParts {
+    static __device__ __forceinline__ void put(uint16_t* b, int row, int c, float4 v) {
+        const uint2 high = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w));
+        *reinterpret_cast<uint2*>(b + row * 2 * KSB + c) = high;
+        *reinterpret_cast<uint2*>(b + (row * 2 + 1) * KSB + c) = make_uint2(left2(v.x, v.y, high.x), left2(v.z, v.w, high.y));
+    }
+};
+template <> struct Values<BF16_PARTS> { typedef uint16_t V; typedef PutParts Put; static constexpr int STRIDE = 2 * KSB; };
 
 template <int T, class V, class Put>
 struct KeyStage {
@@ -93,14 +103,14 @@ template <Form F>
 __global__ void __launch_bounds__(256) tensor(Args p) {
     typedef typename Values<F>::V V;
     constexpr int KS = Values<F>::STRIDE, STAGE = KEYS * KS;
-    constexpr bool TF = F == TF32_LANE_HEADS, HEADS = F == BF16_HEAD_PRODUCTS;
+    constexpr bool TF = F == TF32_LANE_HEADS, HEADS = F == BF16_HEAD_PRODUCTS, SPLIT = F == BF16_PARTS;
     extern __shared__ __align__(16) char smem[];
     V* keys = reinterpret_cast<V*>(smem);
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, g = lane / 4, c = lane % 4, row0 = blockIdx.y * 32;
     const int stages = (p.N + KEYS - 1) / KEYS;
     if ((int) blockIdx.x >= stages) return;
     constexpr int KP = TF ? 8 : 16, PARTS = W / KP, PRODUCTS = HEADS ? H : 1, N8 = HEADS ? 1 : KEYS / 8;
-    u32 a[PRODUCTS][PARTS][4], low[TF ? PRODUCTS : 1][TF ? PARTS : 1][4];
+    u32 a[PRODUCTS][PARTS][4], low[TF || SPLIT ? PRODUCTS : 1][TF || SPLIT ? PARTS : 1][4];
 #pragma unroll
     for (int h = 0; h < PRODUCTS; ++h)
 #pragma unroll
@@ -118,6 +128,7 @@ __global__ void __launch_bounds__(256) tensor(Args p) {
                     } else {
                         const float2 v = *reinterpret_cast<const float2*>(q + k * 16 + 2 * c + 8 * col);
                         a[h][k][half + 2 * col] = bf2(v.x, v.y);
+                        if constexpr (SPLIT) low[h][k][half + 2 * col] = left2(v.x, v.y, a[h][k][half + 2 * col]);
                     }
                 }
         }
@@ -148,6 +159,10 @@ __global__ void __launch_bounds__(256) tensor(Args p) {
                 } else {
                     b0 = *reinterpret_cast<const u32*>(key + k * 16 + 2 * c);
                     b1 = *reinterpret_cast<const u32*>(key + k * 16 + 2 * c + 8);
+                    if constexpr (SPLIT) {
+                        l0 = *reinterpret_cast<const u32*>(key + KSB + k * 16 + 2 * c);
+                        l1 = *reinterpret_cast<const u32*>(key + KSB + k * 16 + 2 * c + 8);
+                    }
                 }
 #pragma unroll
                 for (int h = 0; h < PRODUCTS; ++h) {
@@ -156,6 +171,10 @@ __global__ void __launch_bounds__(256) tensor(Args p) {
                         mma_tf32(acc[h][n], a[h][k], l0, l1);
                         mma_tf32(acc[h][n], a[h][k], b0, b1);
                     } else {
+                        if constexpr (SPLIT) {
+                            mma_bf16(acc[h][n], low[h][k], b0, b1);
+                            mma_bf16(acc[h][n], a[h][k], l0, l1);
+                        }
                         mma_bf16(acc[h][n], a[h][k], b0, b1);
                     }
                 }
@@ -361,6 +380,7 @@ int main() {
         timed("engine's narrow form", at, [&](Args p) { engine_narrow<<<dim3((p.N + 255) / 256, (p.M + 7) / 8), 256>>>(p); });
         tensored<BF16_LANE_HEADS>("BF16, heads over lanes", at);
         tensored<BF16_HEAD_PRODUCTS>("BF16, a product a head", at);
+        tensored<BF16_PARTS>("three BF16, heads over lanes", at);
         tensored<TF32_LANE_HEADS>("three TF32, heads over lanes", at);
         chained<2, 2, 16, 32, 2>(at);
         chained<2, 4, 16, 64, 2>(at);
