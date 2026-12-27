@@ -1129,6 +1129,37 @@ fn a_window_history_reservation_releases_excess_slabs() {
     assert!(bindings.growth_claim(&[], &raw, 0).unwrap().minimum_bytes > 0);
 }
 
+#[test]
+fn a_window_history_reservation_counts_the_pages_it_alone_holds() {
+    let (context, window, max_advance) = (4096, 300, 16);
+    let device = cpu_device();
+    let granule = device.pool.granule() as usize;
+    let width = (granule / (2 * std::mem::size_of::<f32>() * 256)).max(2);
+    let mut bindings = windowed_store(device, context, window, max_advance, context, width);
+    let store = Rc::clone(&bindings);
+    let cap = window_pages(store.history_page_rows(WINDOW), window + max_advance) * store.history_page_rows(WINDOW);
+    let window_rows = |state: &SequenceState| {
+        let demands = state.reservation_demands(context - state.position());
+        demands.iter().find(|entry| entry.domain == WINDOW).unwrap().rows
+    };
+    let mut state = store.create().unwrap();
+    bindings.provision(&state.reservation_demands(context), 0).unwrap();
+    while state.position() < 2 * window {
+        state = commit(state, max_advance);
+    }
+    assert!(window_rows(&state) <= cap - window);
+    let rest = state.reservation_demands(context - state.position());
+    assert_eq!(bindings.growth_claim(&[], &rest, 0).unwrap().minimum_bytes, 0);
+
+    let kept = state.checkpoint();
+    assert_eq!(window_rows(&state), cap);
+    drop(kept);
+
+    while state.position() < context {
+        state = commit(state, max_advance);
+    }
+}
+
 /// Selected-read (indexed) target domains and draft head domains read earlier
 /// rows of their launch/advance as stored history (`cached_causal_domain`,
 /// `SlotAppends::every_domain`), so their `span_limit` must budget those

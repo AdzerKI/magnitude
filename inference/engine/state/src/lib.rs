@@ -391,6 +391,37 @@ impl Arena {
         count
     }
 
+    fn references(&self, start: usize, end: usize) -> usize {
+        let first = self
+            .runs
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&row, _)| row);
+        self.runs
+            .range(first..end)
+            .map(|(&row, run)| {
+                let covered = (row + run.count).min(end).saturating_sub(row.max(start));
+                covered * run.references
+            })
+            .sum()
+    }
+
+    fn sole_pages(&self, history: u64) -> usize {
+        self.entries[&history]
+            .ranges
+            .iter()
+            .map(|&(start, count)| {
+                let end = start + count;
+                (start / self.page_rows..end.div_ceil(self.page_rows))
+                    .filter(|page| {
+                        let (from, to) = (page * self.page_rows, (page + 1) * self.page_rows);
+                        self.references(from, to) == end.min(to) - start.max(from)
+                    })
+                    .count()
+            })
+            .sum()
+    }
+
     /// Rows a fresh history can take: the rows of every free page.
     fn available(&self) -> usize {
         self.free_page_count() * self.page_rows
@@ -841,6 +872,10 @@ impl Claims {
 
     fn end(&self) -> Option<usize> {
         self.entry(Entry::end)
+    }
+
+    fn sole_pages(&self) -> usize {
+        self.arena.borrow().sole_pages(self.id)
     }
 
     /// Where this history grows: after its last row, or as a new history if empty.
@@ -3031,12 +3066,15 @@ impl SequenceState {
     }
     /// Free rows to back or keep for a reservation. Unlike a launch queue,
     /// a reservation can cover the entire prompt; a window prebacks only its
-    /// priced bound. Launch provisioning separately covers tentative rows.
+    /// priced bound less the pages it alone holds, which it frees as it
+    /// slides. Launch provisioning separately covers tentative rows.
     pub fn reservation_demands(&self, rows: usize) -> Vec<RowDemand> {
         let mut demands = self.demands(rows);
         for demand in &mut demands {
-            if let Some(cap) = self.snapshot.store.domains[demand.domain.0].window_reservation_rows {
-                demand.rows = demand.rows.min(cap);
+            let domain = &self.snapshot.store.domains[demand.domain.0];
+            if let Some(cap) = domain.window_reservation_rows {
+                let sole = self.snapshot.domains[demand.domain.0].claims.sole_pages() * domain.page_rows;
+                demand.rows = demand.rows.min(cap.saturating_sub(sole));
             }
         }
         demands
