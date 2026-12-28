@@ -96,7 +96,7 @@ constexpr int ACT = BM * 64 + BM * 8, WGT = BN * 64, PACK = WGT + BN * 4, SUPERS
 enum Weights { GROUPED, MMA16 };
 enum Acts { BULK, BLOCK, ROWS };
 enum Sync { BARRIERS, GROUPS };
-enum Fold { LOAD = 0, ROWSUM = 1, FOLD32 = 32, FOLD64 = 64 };
+enum Fold { LOAD = 0, ROWSUM = 1, FOLD32 = 32, FOLD64 = 64, FOLD128 = 128, FOLD256 = 256 };
 
 __host__ __device__ constexpr int act_bytes(Acts a) { return a == ROWS ? BM * PITCH + BM * 8 : ACT; }
 __host__ __device__ constexpr int stage_bytes(Weights w, Acts a) { return act_bytes(a) + (w == MMA16 ? WGT : PACK); }
@@ -217,7 +217,14 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
         if constexpr (W == MMA16 && !RECORDS) if (n == 0) load_supers(tile, 0);
         const int live = CHECKED ? (min(p.M - (band * BM + wm * MI * 16), MI * 16) + 15) / 16 : MI;
         float acc[MI][NJ][2][4] = {};
-        int sum[MI][NJ][2][4] = {};
+        constexpr bool SPANS = F >= FOLD128;
+        constexpr int SPAN = SPANS ? F / 64 : 1;
+        int sum[MI][NJ][2][4];
+        auto cleared = [&] {
+#pragma unroll
+            for (int i = 0; i < MI * NJ * 8; ++i) sum[i / (NJ * 8)][i / 8 % NJ][i / 4 % 2][i % 4] = SPANS ? BIAS : 0;
+        };
+        cleared();
         for (int kb = 0; kb < kblocks; ++kb, ++n) {
             const int st = n % ST;
             const u8* base = raw + st * STAGE;
@@ -330,7 +337,7 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                                 acc[mi][j][h][e] = fma_rn(k[j][h][e & 1], scaled(x[e >> 1], c[j][h][e]), acc[mi][j][h][e]);
                 }
             }
-            if constexpr (F == ROWSUM) {
+            if constexpr (F == ROWSUM || SPANS) {
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     u32 r[NJ][4];
@@ -346,6 +353,21 @@ __global__ void __launch_bounds__(NT, RESIDENTS) gemm(const __grid_constant__ Ar
                     }
                 }
             }
+            if constexpr (SPANS)
+                if (kb % SPAN == SPAN - 1) {
+#pragma unroll
+                    for (int mi = 0; mi < MI; ++mi) {
+                        const float x[2] = {xs[mi * 16 + g].x, xs[mi * 16 + g + 8].x};
+#pragma unroll
+                        for (int j = 0; j < NJ; ++j)
+#pragma unroll
+                            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                                for (int e = 0; e < 4; ++e)
+                                    acc[mi][j][h][e] = fma_rn(factor(j, h, e & 1, 0), scaled(x[e >> 1], sum[mi][j][h][e]), acc[mi][j][h][e]);
+                    }
+                    cleared();
+                }
             if constexpr (S == BARRIERS) {
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 __syncwarp();
@@ -560,12 +582,12 @@ template <int ST, Weights W, Acts A, Sync S, Fold F, int RESIDENTS> void run(con
         CK(cudaMemcpy(out.data(), p.out, out.size() * 2, cudaMemcpyDeviceToHost));
         std::mt19937 rng(3);
         for (int i = 0; i < 400; ++i) {
-            const int m = rng() % p.M, n = rng() % p.N, G = F == ROWSUM ? p.K : F;
+            const int m = rng() % p.M, n = rng() % p.N, G = F == ROWSUM ? p.K : F, last = F >= FOLD128 ? (F / 64 - 1) * 2 : 0;
             double ref = 0, mag = 0;
             for (int b = 0; b < p.K / G; ++b) {
                 int sum = 0;
                 for (int c = 0; c < G; ++c) sum += (int) at.a[(size_t) m * p.K + b * G + c] * at.w[(size_t) n * p.K + b * G + c];
-                const double v = (double) sum * at.x[(size_t) m * (p.K / 32) + b * (G / 32)] * at.k[(size_t) n * (p.K / 32) + b * (G / 32)];
+                const double v = (double) sum * at.x[(size_t) m * (p.K / 32) + b * (G / 32) + last] * at.k[(size_t) n * (p.K / 32) + b * (G / 32) + last];
                 ref += v; mag += std::fabs(v);
             }
             worst = std::max(worst, std::fabs(bf(out[(size_t) m * p.N + n]) - ref) / mag);
@@ -666,9 +688,15 @@ int main() {
             run<2, MMA16, ROWS, GROUPS, FOLD32, 2>(at, TILED);
             run<2, MMA16, ROWS, GROUPS, ROWSUM, 2>(at, TILED);
             run<2, MMA16, ROWS, GROUPS, ROWSUM, 1>(at, TILED);
+            run<2, MMA16, ROWS, GROUPS, FOLD128, 2>(at, TILED);
+            run<2, MMA16, ROWS, GROUPS, FOLD128, 1>(at, TILED);
+            run<2, MMA16, ROWS, GROUPS, FOLD256, 1>(at, TILED);
             run<2, GROUPED, BULK, BARRIERS, FOLD32, 2>(at, RESIDENT);
             run<2, GROUPED, BULK, BARRIERS, ROWSUM, 2>(at, RESIDENT);
             run<2, GROUPED, BULK, BARRIERS, ROWSUM, 1>(at, RESIDENT);
+            run<2, GROUPED, BULK, BARRIERS, FOLD128, 2>(at, RESIDENT);
+            run<2, GROUPED, BULK, BARRIERS, FOLD128, 1>(at, RESIDENT);
+            run<2, GROUPED, BULK, BARRIERS, FOLD256, 1>(at, RESIDENT);
         }
 #else
         for (int pass = 0; pass < 2; ++pass) {
