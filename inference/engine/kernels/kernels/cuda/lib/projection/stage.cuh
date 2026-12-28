@@ -1666,9 +1666,10 @@ __device__ __forceinline__ void form_row_warp(const Pro &pro, u32 m, u64 K, u8 *
 // `groups` (each group's (d, d * sum q)). Any s8 row source gives `row(m)`
 // (the row's codes) and `groups_of(m)` (its groups) for m < M, and
 // `entries()`, their order: the rows the int8 GEMM reads.
-template <bool ENTRIES, bool GROUP64 = false> struct QuantizedRows {
+template <bool ENTRIES, unsigned GROUP64 = 0u> struct QuantizedRows {
     __host__ __device__ static constexpr bool entries() { return ENTRIES; }
-    __host__ __device__ static constexpr bool group64() { return GROUP64; }
+    __host__ __device__ static constexpr bool group64() { return GROUP64 == 1u; }
+    __host__ __device__ static constexpr bool row_scaled() { return GROUP64 == 2u; }
     const u8 *q;
     u64 width;
     const float2 *groups;
@@ -1691,9 +1692,10 @@ template <bool ENTRIES> __device__ __forceinline__ u32 s8_real_offset(u32 v) {
 
 // Quantize one 256-column block already rotated into per-warp shared memory
 // `warp_vals[0..256)` (lanes 0..7 quantize one 32-value group each).
-template <bool ENTRIES, bool GROUP64>
+template <bool ENTRIES, unsigned GROUP64>
 __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals, u32 lane, u32 m, u64 K, u64 blk,
                                                          u8 *q_row, float2 *groups) {
+    static_assert(GROUP64 != 2u, "rotated rows are quantized a block at a time, before the row's peak is known");
     if (lane < 8u) {
         const u64 group = (blk >> 5u) + lane;
         const float *src = warp_vals + lane * 32u;
@@ -1704,7 +1706,7 @@ __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals,
             values[j] = src[j];
             maximum = packets::peak_with(maximum, values[j]);
         }
-        if constexpr (GROUP64)
+        if constexpr (GROUP64 == 1u)
             maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffu, maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
@@ -1727,11 +1729,42 @@ __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals,
     }
 }
 
+template <class Pro>
+__device__ __forceinline__ float row_peak(const Pro &pro, const float *factors, u32 m, u64 K) {
+    __shared__ float peaks[32];
+    const u32 warp = threadIdx.x >> 5u;
+    const u32 warps = blockDim.x >> 5u;
+    const bool vec4 = pro_can_vec4(pro, m);
+    float peak = 0.0f;
+    for (u64 k = (u64)threadIdx.x * 4ull; k < K; k += (u64)blockDim.x * 4ull) {
+        float v[4];
+        if (vec4) {
+            pro_value4(pro, factors, m, k, v);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                v[j] = pro.value(factors, m, k + j);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            peak = packets::peak_with(peak, v[j]);
+    }
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1)
+        peak = packets::peak_with(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+    if ((threadIdx.x & 31u) == 0u)
+        peaks[warp] = peak;
+    __syncthreads();
+    for (u32 w = 0; w < warps; ++w)
+        peak = packets::peak_with(peak, peaks[w]);
+    return peak;
+}
+
 // Staging launch of the INT8 candidate, one block per row m: the prologue's
 // row x[m, :] (rounded to A) quantized per 32 codes into `q` ([M, K] bytes,
 // virtual order, ENTRIES: `s8_real_offset`) and `groups` ([M, K / 32]
 // (d, d * sum q)).
-template <bool ENTRIES, bool GROUP64 = false, class Pro>
+template <bool ENTRIES, unsigned GROUP64 = 0u, class Pro>
 __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q, float2 *groups) {
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
@@ -1762,9 +1795,12 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
         return;
     }
     const bool vec4 = pro_can_vec4(pro, m);
+    float peak = 0.0f;
+    if constexpr (GROUP64 == 2u)
+        peak = row_peak(pro, factors, m, K);
     for (u64 group = threadIdx.x; group < K / 32; group += blockDim.x) {
         float values[32];
-        float maximum = 0.0f;
+        float maximum = peak;
         const u64 base = group * 32;
         if (vec4) {
 #pragma unroll
@@ -1787,7 +1823,7 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
                 maximum = packets::peak_with(maximum, values[j]);
             }
         }
-        if constexpr (GROUP64)
+        if constexpr (GROUP64 == 1u)
             maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
@@ -1869,7 +1905,7 @@ __device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, 
 // Single-pass staging of row `m` for mixed segmented projections (some segments
 // INT8-admitted, others 16-bit): writes the 16-bit `Storage` row into `act_out`
 // and the s8 codes + groups into `q` / `groups` from the same normalized values.
-template <bool ENTRIES, class Storage = Act, bool GROUP64 = false, class Pro>
+template <bool ENTRIES, class Storage = Act, unsigned GROUP64 = 0u, class Pro>
 __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 K, u8 *act_out, u8 *q,
                                                      float2 *groups) {
     static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
@@ -1907,9 +1943,12 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
         }
         return;
     }
+    float peak = 0.0f;
+    if constexpr (GROUP64 == 2u)
+        peak = row_peak(pro, factors, m, K);
     for (u64 group = threadIdx.x; group < K / 32; group += blockDim.x) {
         float values[32];
-        float maximum = 0.0f;
+        float maximum = peak;
         const u64 base = group * 32;
         if (vec4) {
 #pragma unroll
@@ -1933,7 +1972,7 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
             }
         }
         act_dst.template put_span<32>(base, values);
-        if constexpr (GROUP64)
+        if constexpr (GROUP64 == 1u)
             maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
@@ -1960,7 +1999,7 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
 // INT8-admitted rotated segments: writes unrotated 16-bit rows to `unrot_out`,
 // optional rotated 16-bit rows to `rot_act_out` (when non-null), and rotated s8
 // codes + groups to `q` / `groups`.
-template <int RHT_MODE, bool ENTRIES, class Storage = Act, bool GROUP64 = false, class Pro>
+template <int RHT_MODE, bool ENTRIES, class Storage = Act, unsigned GROUP64 = 0u, class Pro>
 __device__ __forceinline__ void stage_row_s8_and_dual_act(const Pro &pro, u32 m, u64 K, u8 *rot_act_out,
                                                           u8 *unrot_out, u8 *q, float2 *groups) {
     static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
