@@ -276,7 +276,7 @@ __global__ void routed_combine_stage(SEISMIC_KERNEL_PARAMS) {
         const projection::Plain<Act, projection::AllRows> raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
                                                               SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
         projection::stage_row_s8<EXPAND_ENTRIES, EXPAND_K64>(
-            projection::with_rht<SEISMIC_STATIC_SRHT>(raw), blockIdx.x, SEISMIC_DIM_H,
+            projection::with_rht<SEISMIC_STATIC_SRHT>(raw), blockIdx.x, (projection::u32)SEISMIC_DIM_M, SEISMIC_DIM_H,
             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
             reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
     } else {

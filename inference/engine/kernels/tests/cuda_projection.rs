@@ -2353,14 +2353,16 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         strict_res.overall.params
     );
 
-    mixed_segmented_gated_delta_parity(&device, &charges, q3k, 1, &mut rng);
+    mixed_segmented_gated_delta_parity(&device, &charges, q3k, 1, 70, &mut rng);
 }
 
 #[test]
 fn cuda_dense_k64_row_fold_i8g64_mixed_segmented_parity() {
     let Some(device) = cuda() else { return };
     let charges = seismic::Charges::tally(&device);
-    mixed_segmented_gated_delta_parity(&device, &charges, Format::I8_ROW, 2, &mut Rng(6402));
+    for rows in [40, 70, 200, 256] {
+        mixed_segmented_gated_delta_parity(&device, &charges, Format::I8_ROW, 2, rows, &mut Rng(6402));
+    }
 }
 
 /// Mixed segmented gated_delta_project (QW=`qkv`, GW=q4k, AW=bf16, BW=f32):
@@ -2371,9 +2373,10 @@ fn mixed_segmented_gated_delta_parity(
     charges: &seismic::Charges,
     qkv: Format,
     k64: u64,
+    rows: usize,
     rng: &mut Rng,
 ) {
-    let (h, rows) = (256usize, 70usize);
+    let h = 256usize;
     let absent = f32_tensor(device, &[0], &[]);
     let (nk, nv, w) = (2usize, 4usize, 32usize);
     let qkv_rows = (2 * nk + nv) * w;

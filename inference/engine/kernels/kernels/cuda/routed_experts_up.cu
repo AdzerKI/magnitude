@@ -95,8 +95,9 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
     const unsigned first = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_FIRST))[0];
     if constexpr (GROUPED_S8)
         projection::stage_row_s8<UP_ENTRIES, UP_GROUP64>(
-            source, first + blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
-                                 reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
+            source, first + blockIdx.x, (projection::u32)SEISMIC_DIM_M, SEISMIC_DIM_H,
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
+            reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
     else
         projection::materialize_operand_row<Operands>(source, first + blockIdx.x, SEISMIC_DIM_H,
             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED));
@@ -159,7 +160,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
                 STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)                                        \
                        : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                           \
                 STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0,                                      \
-                SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), SEISMIC_DIM_H),                                \
+                SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), SEISMIC_DIM_H, (projection::u32)SEISMIC_DIM_M), \
             order, SEISMIC_ORDER_STRIDE_0, SEISMIC_ORDER_STRIDE_1, (projection::u32)SEISMIC_DIM_T);        \
         if constexpr (FUSED_S8) {                                                                                \
             const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_GROUP64, decltype(epi)> fused_epi{        \
@@ -442,7 +443,7 @@ __device__ void routed_experts_up_quantize3_block(SEISMIC_KERNEL_PARAMS) {
                : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT) + rows * SEISMIC_DIM_F * 2,                   \
             SEISMIC_DIM_F,                                                                                 \
             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS) + rows * (SEISMIC_DIM_F / 32) * 8,          \
-            SEISMIC_DIM_F);                                                                                \
+            SEISMIC_DIM_F, live);                                                                          \
         routed::routed_gemm<DOWN_BM, S8, Operands>(                                                        \
             reinterpret_cast<projection::u8 *>(dynamic_shared), source, live, SEISMIC_DIM_F, blockIdx.x,   \
             SEISMIC_DIM_H,                                                                                 \
