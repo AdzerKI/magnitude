@@ -1755,8 +1755,8 @@ native routed_experts for metal from "metal/routed_experts.metal":
 # tunable simdgroup-matrix tiles.)
 native routed_experts for cuda from "cuda/routed_experts.cu":
     static (H, F, GS, GR, US, UR, DS, DR, LB, CD, RHT)
-    where RHT == 0 or OPERAND != 2
     records (expert_gate, expert_up, expert_down, records_gate, records_up, records_down)
+    where RHT == 0 or OPERAND != 2
     project routed grouped (expert_gate, expert_up) down (expert_down)
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
     launch routed_experts_rht before quantize when RHT == 1 and INT8 == 0:
@@ -2761,8 +2761,8 @@ native routed_experts_up for metal from "metal/routed_experts_up.metal":
 
 native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     static (H, F, US, UR, DS, DR, CD, RHT)
-    where RHT == 0 or OPERAND != 2
     records (expert_up, expert_down, records_up, records_down)
+    where RHT == 0 or OPERAND != 2
     project routed grouped (expert_up) down (expert_down)
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
     launch routed_experts_up_rht before quantize when RHT == 1:
