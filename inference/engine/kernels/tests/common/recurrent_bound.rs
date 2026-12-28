@@ -42,10 +42,15 @@
 //!   units, `T = (I + A)^-1` by `(I - A)(I + A²)(I + A⁴)`.
 //! - CUDA's chunk: the same form over pieces of `CUDA_CHUNK_PIECE` rows with `T` by forward
 //!   substitution; operands on f16 tensor cores with F32 accumulation: `V`,
-//!   `Tb`, `D`, `Q` and the output's `U` as one f16 (2^-11 relative), `S`,
+//!   `S`, `D`, `Q` and the output's `U` as one f16 (2^-11 relative), `Tb`,
 //!   `K`, `Z` and the state update's `U` and `K'` as a high and a low f16
 //!   (2^-22 relative), and every f16 element in the subnormal range held to
-//!   2^-25 absolutely.
+//!   2^-25 absolutely. Under one decay per head `q` and `k` are one f16 that
+//!   every product of the piece reads, `A` and `D` too: the piece then runs
+//!   the rule exactly on the rounded rows, and the rounding is an error of the
+//!   row's inputs, not of a product.
+//! - Vulkan's cooperative-matrix chunk: CUDA's, with `S` and `K` split and
+//!   `Tb` as one f16, `A` and `D` from the F32 rows.
 //!
 //! The chunk forms compute the same real map as the step, so the incoming
 //! error and the inputs' errors propagate through the step's recursion; only
@@ -54,16 +59,15 @@
 //!
 //! # CUDA's chunk state error
 //!
-//! The state leaves a piece as `S' = S diag(f) + Uᵀ K'` with `U = Tb Z`. The
-//! split operands (`S`, `K`, `Z`, the update's `U` and `K'`) carry 2^-22, as
-//! an F32 form does; the single f16 `Y`, `D`, `Q` and output `U` reach only
-//! the outputs. What reaches the state at 2^-11 is `Tb` and `V` (one f16
-//! each, plus the 2^-25 floor): `ΔU = Σ_s (2^-11 |Tb_ts| |Z_s| + ΔV_s |Tb_ts|)`,
-//! which `S'` adds at the size of its own increments. A CPU model of the form
-//! with each class of operand rounded alone puts 2.5e-3 of the state's RMS on
-//! `V`, 2.1e-3 on `Tb`, and about 1e-6 on everything else: the margin the
-//! hand bound (1.5e-2) left is these two roundings, three to four orders
-//! above an F32 form's.
+//! The state leaves a piece as `S' = S diag(f) + Uᵀ K'` with `U = Tb Z`; its
+//! own F32 values are never rounded further. The split operands (`Tb`, `Z`,
+//! the update's `U`) carry 2^-22, as an F32 form does; the single f16 `Y`,
+//! `D`, `Q` and output `U` reach only the outputs. What reaches the state at
+//! 2^-11 is `V`, `S` inside `X` and, under one decay per head, `k`:
+//! `ΔU = Σ_s |Tb_ts| (ΔV_s + ΔX_s)`, which `S'` adds at the size of its own
+//! increments. A CPU model of the form over 1024 rows with each class of
+//! operand rounded alone puts 2.0e-4 of the state's RMS on `V`, 2.3e-4 on `k`
+//! and 0.8e-4 on `S`; one f16 of `Tb`, split here, would add 2.6e-4.
 
 #![allow(dead_code)]
 
@@ -139,6 +143,7 @@ impl Native {
                 Some(Pieces {
                     size: METAL_CHUNK_PIECE,
                     operands: Operands::F16,
+                    staging: Staging::SPLIT_STATE,
                     inverse: Inverse::Substitution,
                 })
             }
@@ -146,6 +151,7 @@ impl Native {
                 Some(Pieces {
                     size: CUDA_CHUNK_PIECE,
                     operands: Operands::F16,
+                    staging: Staging::SPLIT_INVERSE,
                     inverse: Inverse::Substitution,
                 })
             }
@@ -153,6 +159,7 @@ impl Native {
                 Some(Pieces {
                     size: VULKAN_CHUNK_PIECE,
                     operands: Operands::F16,
+                    staging: Staging::SPLIT_STATE,
                     inverse: Inverse::Substitution,
                 })
             }
@@ -165,7 +172,30 @@ impl Native {
 struct Pieces {
     size: usize,
     operands: Operands,
+    staging: Staging,
     inverse: Inverse,
+}
+
+#[derive(Clone, Copy)]
+struct Staging {
+    state: Staged,
+    solve: Staged,
+    rounds_rows: bool,
+}
+
+impl Staging {
+    const SPLIT_STATE: Staging =
+        Staging { state: Staged::Split, solve: Staged::Single, rounds_rows: false };
+    const SPLIT_INVERSE: Staging =
+        Staging { state: Staged::Single, solve: Staged::Split, rounds_rows: true };
+
+    fn queries_and_keys(self, decay_width: usize) -> (Staged, Staged) {
+        if self.rounds_rows && decay_width == 1 {
+            (Staged::Exact, Staged::Exact)
+        } else {
+            (Staged::Single, Staged::Split)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -444,6 +474,23 @@ struct InputErrors {
     rho: Vec<f64>,
 }
 
+impl InputErrors {
+    fn round_rows(&mut self, prepared: &[f32], width: usize) {
+        let (queries, keys) = prepared.split_at(self.dq.len());
+        for (values, errors, norms) in [
+            (queries, &mut self.dq, &mut self.dq_norm),
+            (keys, &mut self.dk, &mut self.dk_norm),
+        ] {
+            for (error, value) in errors.iter_mut().zip(values) {
+                *error += Operands::F16.element(Staged::Single, f64::from(value.abs()) + *error);
+            }
+            for (norm, row) in norms.iter_mut().zip(errors.chunks(width)) {
+                *norm = row.iter().map(|error| error * error).sum::<f64>().sqrt();
+            }
+        }
+    }
+}
+
 impl Trace {
     fn inputs(&self, row: &RowTrace, f: &Functions) -> InputErrors {
         let s = &self.shape;
@@ -562,7 +609,14 @@ impl Trace {
         let f = Functions::of(native.backend());
         let s = &self.shape;
         let (nv, w, dw) = (s.value_heads, s.width, s.decay_width);
-        let inputs: Vec<InputErrors> = self.rows.iter().map(|row| self.inputs(row, &f)).collect();
+        let mut inputs: Vec<InputErrors> = self.rows.iter().map(|row| self.inputs(row, &f)).collect();
+        if native.pieces().is_some_and(|form| form.staging.rounds_rows) && dw == 1 {
+            for slot in &self.slots {
+                for at in slot.first..slot.first + native.chunked(slot) {
+                    inputs[at].round_rows(&self.rows[at].prepared, w);
+                }
+            }
+        }
         let mut raw = vec![0.0f64; self.mixed.len()];
         let mut delta = vec![None; s.banks];
         let mut tape = vec![None; s.banks];
@@ -1066,8 +1120,14 @@ impl PieceContext {
         let (nk, w) = (s.key_heads, s.width);
         let n = self.rows;
         let ops = self.form.operands;
+        let staging = self.form.staging;
+        let (queries, keys) = staging.queries_and_keys(s.decay_width);
+        let split_solve = matches!(staging.solve, Staged::Split);
         let accumulate = gamma(w);
-        let multiples = if ops == Operands::F16 { 2 } else { 1 };
+        let multiples = match ops {
+            Operands::F16 => 2 + usize::from(split_solve),
+            Operands::F32 => 1,
+        };
         let u_abs: Vec<f64> = (0..n)
             .map(|t| {
                 let st = &trace.rows[first + t];
@@ -1080,17 +1140,18 @@ impl PieceContext {
                 v.abs() + self.kappa[t] * sigma
             })
             .collect();
-        // Z = V - γ X: X's operands (S and the decayed K, both high + low)
-        // and F32 accumulation, V as one f16.
+        // Z = V - γ X: X's operands (S and the decayed K, as the form stages
+        // them) and F32 accumulation, V as one f16.
         let d_z: Vec<f64> = (0..n)
             .map(|t| {
                 let v = f64::from(trace.rows[first + t].prepared[2 * nk * w + head * w + i]);
                 let x = (accumulate + self.theta[t] + U) * self.kappa[t] * sigma
-                    + ops.dot(Staged::Split, self.kappa[t], Staged::Split, sigma, w);
+                    + ops.dot(keys, self.kappa[t], staging.state, sigma, w);
                 x + ops.element(Staged::Single, v) + U * z_abs[t]
             })
             .collect();
-        // U = Tb Z: Z as a high and a low f16, Tb as one, accumulated in F32.
+        // U = Tb Z: Z as a high and a low f16, Tb as one or as both (their
+        // low × low part omitted), accumulated in F32.
         let d_u: Vec<f64> = (0..n)
             .map(|t| {
                 let (mut error, mut magnitude) = (0.0, 0.0);
@@ -1099,10 +1160,13 @@ impl PieceContext {
                     let (tb, dtb) = (self.tb[t][s_row], self.d_tb[t][s_row]);
                     let (ez, et) = (
                         ops.element(Staged::Split, zz),
-                        ops.element(Staged::Single, tb + dtb),
+                        ops.element(staging.solve, tb + dtb),
                     );
                     error +=
                         dtb * zz + (tb + dtb) * d_z[s_row] + ez * (tb + dtb) + zz * et + ez * et;
+                    if split_solve {
+                        error += ops.element(Staged::Single, zz) * ops.element(Staged::Single, tb + dtb);
+                    }
                     magnitude += (tb + dtb) * zz;
                 }
                 error + gamma(multiples * n) * magnitude
@@ -1112,7 +1176,7 @@ impl PieceContext {
         let out: Vec<f64> = (0..n)
             .map(|t| {
                 let y = (accumulate + self.theta[t] + U) * self.kappa_q[t] * sigma
-                    + ops.dot(Staged::Single, self.kappa_q[t], Staged::Single, sigma, w);
+                    + ops.dot(queries, self.kappa_q[t], Staged::Single, sigma, w);
                 let (mut error, mut magnitude) = (0.0, self.kappa_q[t] * sigma);
                 for s_row in 0..=t {
                     let du = d_u[s_row] + ops.element(Staged::Single, u_abs[s_row] + d_u[s_row]);
@@ -1126,8 +1190,8 @@ impl PieceContext {
                     + U * f64::from(trace.rows[first + t].state[head * w + i].output)
             })
             .collect();
-        // S' = S diag(f) + Σ_s U_s K'_s: U_s tail_s and K'_s each a high and
-        // a low f16.
+        // S' = S diag(f) + Σ_s U_s K'_s: U_s tail_s a high and a low f16, K'_s
+        // too unless the form rounds its rows once.
         let mut state = (self.last_theta + U) * self.last * sigma;
         let mut magnitude = self.last * sigma;
         for s_row in 0..n {
@@ -1135,8 +1199,8 @@ impl PieceContext {
             let d_weight = d_u[s_row] * self.tail[s_row] + (self.tail_theta[s_row] + U) * weight;
             let kp = self.update_norm[s_row];
             let ew = ops.element(Staged::Split, weight + d_weight);
-            let ek = ops.vector(Staged::Split, kp, w);
-            let low = if ops == Operands::F16 {
+            let ek = ops.vector(keys, kp, w);
+            let low = if ops == Operands::F16 && matches!(keys, Staged::Split) {
                 (U16 * (weight + d_weight) + ETA16) * (U16 * kp + ETA16 * (w as f64).sqrt())
             } else {
                 0.0

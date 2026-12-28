@@ -13,7 +13,8 @@
 //   S <- S diag(exp G_last) + U^T (K o exp(G_last - G)).
 // Padding rows past a piece carry zero q, k, v, decay and beta. How the decay
 // enters is the rule's `Decay` form: one decay per head factors out of every
-// product (`Decay<.., 1>`: K K^T and Q K^T once per key head, the decays as
+// product (`Decay<.., 1>`: q and k rounded to f16 once and read so by every
+// product, K K^T and Q K^T once per key head on tensor cores, the decays as
 // F32 scalars on the products), one per key channel enters inside them
 // (`Decay<.., W>`: A and D as direct sums, decayed f16 operand rows per value
 // head).
@@ -21,8 +22,8 @@
 // `prepare`, one block per (piece, key head): convolution, SiLU and L2 norms
 // of the piece's q/k rows and of the v rows of the key head's value heads,
 // the form's products, A and D, and per value head Tb (forward substitution,
-// one lane per column). It writes per value head the f16 v rows, Tb and D,
-// then the form's operands and gates.
+// one lane per column). It writes per value head the f16 v rows, Tb as a high
+// and a low f16 and D, then the form's operands and gates.
 // `scan`, one block per (ROWS state rows, value head, slot): each warp keeps
 // 16 state rows as m16n8k16 accumulators (S rows by key columns, F32) and
 // applies the slot's pieces in order on tensor cores (f16 operands, F32
@@ -87,8 +88,8 @@ static_assert(SEISMIC_CONVOLUTION_STRIDE_1 == 1 && SEISMIC_CONVOLUTION_STRIDE_0 
 // A value head's piece record starts with its v rows, Tb and D; the form
 // appends its own operands and gates.
 constexpr u64 RECORD_V = 0;                                       // f16 [16][W]
-constexpr u64 RECORD_TB = static_cast<u64>(PIECE) * W * 2;        // f16 [16][16]
-constexpr u64 RECORD_D = RECORD_TB + PIECE * PIECE * 2;           // f16 [16][16]
+constexpr u64 RECORD_TB = static_cast<u64>(PIECE) * W * 2;        // f16 [2][16][16], high and low
+constexpr u64 RECORD_D = RECORD_TB + 2 * PIECE * PIECE * 2;       // f16 [16][16]
 
 // The slot's chunked pieces (the rows before its stop row): none for a
 // sequential (short) slot.
@@ -137,7 +138,13 @@ __device__ __forceinline__ Split split(float first, float second) {
     return Split{high, pack(first - rounded.x, second - rounded.y)};
 }
 // A-operand fragments of a 16x16 tile from two 16x8 accumulator tiles
-// (columns 0-7 and 8-15), split into high and low parts.
+// (columns 0-7 and 8-15), as one f16 or split into high and low parts.
+__device__ __forceinline__ void pack_tiles(const float (&left)[4], const float (&right)[4], u32 (&out)[4]) {
+    out[0] = pack(left[0], left[1]);
+    out[1] = pack(left[2], left[3]);
+    out[2] = pack(right[0], right[1]);
+    out[3] = pack(right[2], right[3]);
+}
 __device__ __forceinline__ void split_tiles(const float (&left)[4], const float (&right)[4],
                                             u32 (&high)[4], u32 (&low)[4]) {
     const Split parts[4] = {split(left[0], left[1]), split(left[2], left[3]),
@@ -286,10 +293,11 @@ __device__ __forceinline__ void store_f32_span(float *dst, const float (&values)
 }
 
 // How a rule's decay enters the chunked form. One decay per value head
-// (DECAYS == 1) factors out of the products: the key head's f16 q | k | k_low
-// rows lead each piece, K K^T and Q K^T are formed once per key head, and a
-// value head's record carries gamma = exp(G), tail = exp(G_last - G) and
-// exp(G_last) as F32 scalars, which the scan applies to the products. One
+// (DECAYS == 1) factors out of the products: the key head's f16 q | k rows
+// lead each piece, K K^T and Q K^T are formed from them once per key head, so
+// the rule runs exactly on the rounded rows, and a value head's record
+// carries gamma = exp(G), tail = exp(G_last - G) and exp(G_last) as F32
+// scalars, which the scan applies to the products. One
 // decay per key channel (DECAYS == W) enters inside them: a value head's
 // record carries its decayed operand rows Q o exp G | K o exp G | low |
 // K o exp(G_last - G) | low and the channels' exp(G_last). A key's low part
@@ -299,10 +307,13 @@ struct Decay;
 
 template <class Rule>
 struct Decay<Rule, 1> {
-    static constexpr int OPERAND_WIDTH = 3 * W;
-    // Operand offsets: queries, keys and their low parts for X and Y, and the
-    // keys of the state update.
-    static constexpr int QUERIES = 0, KEYS = W, KEYS_LOW = 2 * W, UPDATE_KEYS = W, UPDATE_KEYS_LOW = 2 * W;
+    static constexpr int OPERAND_WIDTH = 2 * W;
+    // Operand offsets: queries and keys for X and Y, and the keys of the state
+    // update; SPLIT_KEYS, whether both keys carry a low part.
+    static constexpr int QUERIES = 0, KEYS = W, UPDATE_KEYS = W;
+    static constexpr bool SPLIT_KEYS = false;
+    using Prepared = u16;
+    static constexpr int PREPARED_PITCH = W + 8;
     static constexpr u64 OPERAND_BYTES = static_cast<u64>(NK) * PIECE * OPERAND_WIDTH * 2;
     static constexpr u64 RECORD_GATES = RECORD_D + PIECE * PIECE * 2;  // f32 gamma [16], tail [16], last, 3 pad
     static constexpr int GATES = 2 * PIECE + 4;
@@ -310,7 +321,7 @@ struct Decay<Rule, 1> {
     static constexpr u64 PIECE_BYTES = OPERAND_BYTES + NV * RECORD_BYTES;
     static_assert(RECORD_BYTES % 16 == 0 && OPERAND_BYTES % 16 == 0, "16-byte scratch records");
     // A scan stage's shared bytes beyond its 32 per state row.
-    static constexpr unsigned STAGE_BYTES = 96 * W + 1680;
+    static constexpr unsigned STAGE_BYTES = 64 * W + 2192;
 
     __device__ static u8 *record(u8 *pieces, int piece, int head) {
         return pieces + static_cast<u64>(piece) * PIECE_BYTES + OPERAND_BYTES +
@@ -321,29 +332,28 @@ struct Decay<Rule, 1> {
                static_cast<u64>(key_head) * PIECE * OPERAND_WIDTH * 2;
     }
     // Normalized q (part 0) or k (part 1) channels [column, column + CPL) of
-    // row t, as the key head's f16 operands (keys as high + low pairs).
+    // row t, as the key head's f16 operands.
     __device__ static void store_operand(u16 *rows, int t, int part, int column, const float (&values)[CPL]) {
-        u16 *dst = rows + t * OPERAND_WIDTH + part * W + column;
-        if (part == 0) {
-            store_f16_span<CPL>(dst, values);
-        } else {
-            store_f16_split_span<CPL>(dst, rows + t * OPERAND_WIDTH + 2 * W + column, values);
-        }
+        store_f16_span<CPL>(rows + t * OPERAND_WIDTH + part * W + column, values);
     }
+    __device__ static void store_prepared(u16 *row, const float (&values)[CPL]) { store_f16_span<CPL>(row, values); }
 
     // From the piece's normalized q and k rows: beta, A (in `system`), D and
     // the record's gates of the key head's value heads. Every thread calls it.
     __device__ static void products(const typename Rule::Inputs &in, u8 *pieces, const recurrent::Piece &piece,
-                                    int key_head, const float (&queries)[PIECE][W + 1],
-                                    const float (&keys)[PIECE][W + 1], float (&beta)[GROUP][PIECE],
+                                    int key_head, const u16 (&queries)[PIECE][PREPARED_PITCH],
+                                    const u16 (&keys)[PIECE][PREPARED_PITCH], float (&beta)[GROUP][PIECE],
                                     float (&system)[GROUP][PIECE][PIECE + 1]) {
         const recurrent::Inputs &base = Rule::base(in);
         const int n = piece.count;
+        const int warp = threadIdx.x / 32;
         __shared__ float cumulative[GROUP][PIECE];
+        __shared__ float gram[2][PIECE][PIECE + 1];
+        __syncthreads();
         // Gates of the value heads and their inclusive cumulative log decays
         // (16-lane warp prefix sum per member); padding rows have zero decay
-        // and beta.
-        if (threadIdx.x / 32 < (GROUP + 1) / 2) {
+        // and beta. Beside them K K^T and Q K^T of the f16 rows, a warp each.
+        if (warp < (GROUP + 1) / 2) {
             const int member = threadIdx.x / PIECE;
             const int t = threadIdx.x % PIECE;
             float log_decay = 0.0f, b = 0.0f;
@@ -361,28 +371,35 @@ struct Decay<Rule, 1> {
                 cumulative[member][t] = log_decay;
                 beta[member][t] = b;
             }
+        } else if (warp >= PREPARE_WARPS / 2 && warp < PREPARE_WARPS / 2 + 2) {
+            const int matrix = warp - PREPARE_WARPS / 2;
+            const u16(*rows)[PREPARED_PITCH] = matrix == 0 ? keys : queries;
+            const int lane = threadIdx.x % 32;
+            float tiles[2][4] = {};
+#pragma unroll
+            for (int step = 0; step < W / 16; ++step) {
+                u32 a[4], b[4];
+                seismic_ldmatrix_x4(a, &rows[lane % 16][16 * step + 8 * (lane / 16)]);
+                seismic_ldmatrix_x4(b, &keys[lane % 8 + 8 * (lane / 16)][16 * step + 8 * ((lane / 8) % 2)]);
+                const u32 left[2] = {b[0], b[1]}, right[2] = {b[2], b[3]};
+                seismic_mma_m16n8k16_f16(tiles[0], a, left);
+                seismic_mma_m16n8k16_f16(tiles[1], a, right);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    gram[matrix][lane / 4 + 8 * (e / 2)][8 * j + 2 * (lane % 4) + (e & 1)] = tiles[j][e];
         }
         __syncthreads();
 
-        // K K^T and Q K^T in F32 for the causal triangle (s <= t), one (t, s)
-        // pair per thread (two partial sums each), then per value head: A in
-        // shared memory, D and the decays to the record.
+        // Per value head, one (t, s) pair of the causal triangle (s <= t) per
+        // thread: A in shared memory, D and the decays to the record.
         {
             const int t = threadIdx.x / PIECE;
             const int s = threadIdx.x % PIECE;
-            float kk[2] = {0.0f, 0.0f}, qk_dot[2] = {0.0f, 0.0f};
-            if (s <= t && t < n) {
-#pragma unroll 8
-                for (int c = 0; c < W; c += 2) {
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        kk[h] = __fmaf_rn(keys[t][c + h], keys[s][c + h], kk[h]);
-                        qk_dot[h] = __fmaf_rn(queries[t][c + h], keys[s][c + h], qk_dot[h]);
-                    }
-                }
-            }
-            const float key_dot = kk[0] + kk[1];
-            const float query_dot = qk_dot[0] + qk_dot[1];
+            const float key_dot = gram[0][t][s];
+            const float query_dot = gram[1][t][s];
 #pragma unroll
             for (int member = 0; member < GROUP; ++member) {
                 const float *G = cumulative[member];
@@ -423,15 +440,18 @@ template <class Rule>
 struct Decay<Rule, W> {
     static_assert(W <= 128, "the prepare block's static shared memory holds per-channel decays to W 128");
     static constexpr int OPERAND_WIDTH = 5 * W;
+    static constexpr bool SPLIT_KEYS = true;
+    using Prepared = float;
+    static constexpr int PREPARED_PITCH = W + 1;
     static constexpr int QUERIES = 0, KEYS = W, KEYS_LOW = 2 * W, UPDATE_KEYS = 3 * W, UPDATE_KEYS_LOW = 4 * W;
     static constexpr u64 RECORD_ROWS = RECORD_D + PIECE * PIECE * 2;                               // f16 [16][5W]
     static constexpr u64 RECORD_GATES = RECORD_ROWS + static_cast<u64>(PIECE) * OPERAND_WIDTH * 2;  // f32 [W]
     static constexpr int GATES = W;
     static constexpr u64 RECORD_BYTES = RECORD_GATES + GATES * 4;
     static constexpr u64 PIECE_BYTES = NV * RECORD_BYTES;
-    static_assert(RECORD_BYTES == 196 * W + 1024, "the declaration's pieces bytes");
+    static_assert(RECORD_BYTES == 196 * W + 1536, "the declaration's pieces bytes");
     static_assert(RECORD_BYTES % 16 == 0 && RECORD_GATES % 16 == 0, "16-byte scratch records");
-    static constexpr unsigned STAGE_BYTES = 164 * W + 1536;
+    static constexpr unsigned STAGE_BYTES = 164 * W + 2048;
 
     __device__ static u8 *record(u8 *pieces, int piece, int head) {
         return pieces + static_cast<u64>(piece) * PIECE_BYTES + static_cast<u64>(head) * RECORD_BYTES;
@@ -441,6 +461,10 @@ struct Decay<Rule, W> {
     }
     // The decayed operands are formed per value head in `products`.
     __device__ static void store_operand(u16 *, int, int, int, const float (&)[CPL]) {}
+    __device__ static void store_prepared(float *row, const float (&values)[CPL]) {
+#pragma unroll
+        for (int c = 0; c < CPL; ++c) row[c] = values[c];
+    }
 
     // From the piece's normalized q and k rows: beta, then one member value
     // head at a time its per-channel cumulative log decays G [16][W] (zero on
@@ -453,8 +477,8 @@ struct Decay<Rule, W> {
     // (high + low as well as high alone), against 2^-12 and 2^-23 relative in
     // the normal range. Every thread calls it.
     __device__ static void products(const typename Rule::Inputs &in, u8 *pieces, const recurrent::Piece &piece,
-                                    int key_head, const float (&queries)[PIECE][W + 1],
-                                    const float (&keys)[PIECE][W + 1], float (&beta)[GROUP][PIECE],
+                                    int key_head, const float (&queries)[PIECE][PREPARED_PITCH],
+                                    const float (&keys)[PIECE][PREPARED_PITCH], float (&beta)[GROUP][PIECE],
                                     float (&system)[GROUP][PIECE][PIECE + 1]) {
         const recurrent::Inputs &base = Rule::base(in);
         const int n = piece.count;
@@ -588,8 +612,8 @@ __device__ __forceinline__ void prepare(const typename Rule::Inputs &in, u8 *pie
     if (!owned) return;
     const int n = piece.count;
 
-    __shared__ float queries[PIECE][W + 1];
-    __shared__ float keys[PIECE][W + 1];
+    __shared__ __align__(16) typename Form::Prepared queries[PIECE][Form::PREPARED_PITCH];
+    __shared__ __align__(16) typename Form::Prepared keys[PIECE][Form::PREPARED_PITCH];
     __shared__ float beta[GROUP][PIECE];
     __shared__ float system[GROUP][PIECE][PIECE + 1];
 
@@ -656,12 +680,10 @@ __device__ __forceinline__ void prepare(const typename Rule::Inputs &in, u8 *pie
             if (part < 2) {
                 const float inverse = t < n ? rsqrtf(seismic_warp_sum_f32(squares) + base.epsilon) * scale
                                             : 0.0f;
-                float (*rows)[W + 1] = part == 0 ? queries : keys;
+                typename Form::Prepared(*rows)[Form::PREPARED_PITCH] = part == 0 ? queries : keys;
 #pragma unroll
-                for (int c = 0; c < CPL; ++c) {
-                    values[c] *= inverse;
-                    rows[t][column + c] = values[c];
-                }
+                for (int c = 0; c < CPL; ++c) values[c] *= inverse;
+                Form::store_prepared(rows[t] + column, values);
                 Form::store_operand(operands, t, part, column, values);
             } else {
                 store_f16_span<CPL>(v + t * W + column, values);
@@ -689,20 +711,23 @@ __device__ __forceinline__ void prepare(const typename Rule::Inputs &in, u8 *pie
         }
         const float b = beta[member][lane16];
 #pragma unroll
-        for (int i = 0; i < PIECE; ++i) tb[i * PIECE + lane16] = seismic_f32_to_f16(x[i] * b);
+        for (int i = 0; i < PIECE; ++i) {
+            const float solved[1] = {x[i] * b};
+            store_f16_split_span<1>(tb + i * PIECE + lane16, tb + (PIECE + i) * PIECE + lane16, solved);
+        }
     }
 }
 
 // One piece's operands in shared memory: the form's operand rows (row pitch
 // padded by 8 halfs so ldmatrix rows fall in distinct banks), the block's v
-// columns [16][ROWS], Tb and D [16][16] f16, and the form's gates.
+// columns [16][ROWS], Tb (high, low) and D [16][16] f16, and the form's gates.
 template <class Form, unsigned ROWS>
 struct Stage {
     static constexpr int QK_PITCH = Form::OPERAND_WIDTH + 8;
     static constexpr int V_PITCH = ROWS + 8;
     u16 qk[PIECE * QK_PITCH];
     u16 v[PIECE * V_PITCH];
-    u16 td[2 * PIECE * PIECE];
+    u16 td[3 * PIECE * PIECE];
     float gates[Form::GATES];
 };
 
@@ -717,7 +742,7 @@ __device__ __forceinline__ void stage_piece(Stage<Form, ROWS> &stage, u8 *pieces
     const u8 *rec_bytes = Form::record(pieces, piece, head);
     constexpr int QK_CHUNKS = PIECE * OPERAND_WIDTH * 2 / 16;
     constexpr int V_CHUNKS = PIECE * ROWS * 2 / 16;
-    constexpr int TD_CHUNKS = 2 * PIECE * PIECE * 2 / 16;
+    constexpr int TD_CHUNKS = 3 * PIECE * PIECE * 2 / 16;
     constexpr int GATE_CHUNKS = Form::GATES * 4 / 16;
     for (int index = threadIdx.x; index < QK_CHUNKS + V_CHUNKS + TD_CHUNKS + GATE_CHUNKS;
          index += SCAN_THREADS) {
@@ -849,45 +874,44 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         __syncthreads();
         const u16 *queries = stage.qk + Form::QUERIES;
         const u16 *keys = stage.qk + Form::KEYS;
-        const u16 *keys_low = stage.qk + Form::KEYS_LOW;
         const u16 *update_keys = stage.qk + Form::UPDATE_KEYS;
-        const u16 *update_keys_low = stage.qk + Form::UPDATE_KEYS_LOW;
 
         // X^T = S K^T and Y^T = S Q^T: rows are state rows, columns piece
         // rows (two n-tiles).
-        // Separate accumulators for S_high K_high, S_low K_high and S_high
-        // K_low keep the MMA dependency chains short. The outputs, rounded to
-        // the activation element, need only S_high Q.
-        float removed[2][4] = {}, removed_low[2][4] = {}, removed_key_low[2][4] = {};
-        float output[2][4] = {};
+        // S enters them as one f16: V's rounding already moves U by more, and
+        // the F32 state itself is not rounded. A split key's low part has its
+        // own accumulators, which keeps the MMA dependency chains short.
+        float removed[2][4] = {}, output[2][4] = {};
+        [[maybe_unused]] float removed_key_low[2][4] = {};
 #pragma unroll
         for (int step = 0; step < W / 16; ++step) {
-            u32 a[4], a_low[4];
-            split_tiles(state[2 * step], state[2 * step + 1], a, a_low);
+            u32 a[4];
+            pack_tiles(state[2 * step], state[2 * step + 1], a);
             const int t = (lane % 8) + 8 * (lane / 16);
             const int c = 16 * step + 8 * ((lane / 8) % 2);
-            u32 kb[4], qb[4], lb[4];
+            u32 kb[4], qb[4];
             seismic_ldmatrix_x4(kb, keys + t * QK_PITCH + c);
             seismic_ldmatrix_x4(qb, queries + t * QK_PITCH + c);
-            seismic_ldmatrix_x4(lb, keys_low + t * QK_PITCH + c);
             const u32 k0[2] = {kb[0], kb[1]}, k1[2] = {kb[2], kb[3]};
-            const u32 l0[2] = {lb[0], lb[1]}, l1[2] = {lb[2], lb[3]};
             const u32 q0[2] = {qb[0], qb[1]}, q1[2] = {qb[2], qb[3]};
             seismic_mma_m16n8k16_f16(removed[0], a, k0);
             seismic_mma_m16n8k16_f16(removed[1], a, k1);
             seismic_mma_m16n8k16_f16(output[0], a, q0);
             seismic_mma_m16n8k16_f16(output[1], a, q1);
-            seismic_mma_m16n8k16_f16(removed_low[0], a_low, k0);
-            seismic_mma_m16n8k16_f16(removed_low[1], a_low, k1);
-            seismic_mma_m16n8k16_f16(removed_key_low[0], a, l0);
-            seismic_mma_m16n8k16_f16(removed_key_low[1], a, l1);
-        }
-#pragma unroll
-        for (int j = 0; j < 2; ++j)
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                removed[j][e] += removed_low[j][e] + removed_key_low[j][e];
+            if constexpr (Form::SPLIT_KEYS) {
+                u32 lb[4];
+                seismic_ldmatrix_x4(lb, stage.qk + Form::KEYS_LOW + t * QK_PITCH + c);
+                const u32 l0[2] = {lb[0], lb[1]}, l1[2] = {lb[2], lb[3]};
+                seismic_mma_m16n8k16_f16(removed_key_low[0], a, l0);
+                seismic_mma_m16n8k16_f16(removed_key_low[1], a, l1);
             }
+        }
+        if constexpr (Form::SPLIT_KEYS) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) removed[j][e] += removed_key_low[j][e];
+        }
 
         // Z^T = V^T - X^T diag(gamma); U^T = Z^T Tb^T; O^T = Y^T diag(gamma) + U^T D^T
         // (gamma 1 when the decay is inside the operands).
@@ -909,17 +933,19 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         const u32 *td = reinterpret_cast<const u32 *>(stage.td);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const u32 tb[2] = {td[((8 * j + g) * PIECE + 2 * t4) / 2],
-                               td[((8 * j + g) * PIECE + 2 * t4 + 8) / 2]};
+            const u32 *solve = td + ((8 * j + g) * PIECE + 2 * t4) / 2;
+            const u32 tb[2] = {solve[0], solve[4]};
+            const u32 tb_low[2] = {solve[PIECE * PIECE / 2], solve[PIECE * PIECE / 2 + 4]};
             seismic_mma_m16n8k16_f16(update[j], za, tb);
             seismic_mma_m16n8k16_f16(update[j], za_low, tb);
+            seismic_mma_m16n8k16_f16(update[j], za, tb_low);
         }
-        const u32 ua[4] = {pack(update[0][0], update[0][1]), pack(update[0][2], update[0][3]),
-                           pack(update[1][0], update[1][1]), pack(update[1][2], update[1][3])};
+        u32 ua[4];
+        pack_tiles(update[0], update[1], ua);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const u32 d[2] = {td[(PIECE * PIECE + (8 * j + g) * PIECE + 2 * t4) / 2],
-                              td[(PIECE * PIECE + (8 * j + g) * PIECE + 2 * t4 + 8) / 2]};
+            const u32 *mix = td + (2 * PIECE * PIECE + (8 * j + g) * PIECE + 2 * t4) / 2;
+            const u32 d[2] = {mix[0], mix[4]};
             seismic_mma_m16n8k16_f16(output[j], ua, d);
 #pragma unroll
             for (int e = 0; e < 4; ++e)
@@ -950,11 +976,9 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
         for (int pair = 0; pair < W / 16; ++pair) {
             const int t = (lane % 8) + 8 * ((lane / 8) % 2);
             const int c = 16 * pair + 8 * (lane / 16);
-            u32 kb[4], lb[4];
+            u32 kb[4];
             seismic_ldmatrix_x4_trans(kb, update_keys + t * QK_PITCH + c);
-            seismic_ldmatrix_x4_trans(lb, update_keys_low + t * QK_PITCH + c);
             const u32 k0[2] = {kb[0], kb[1]}, k1[2] = {kb[2], kb[3]};
-            const u32 l0[2] = {lb[0], lb[1]}, l1[2] = {lb[2], lb[3]};
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 // Tile j holds key columns 8j + 2 t4 + (e & 1).
@@ -966,8 +990,13 @@ __device__ __forceinline__ void scan(const typename Rule::Inputs &in, u8 *pieces
             seismic_mma_m16n8k16_f16(state[2 * pair + 1], wa, k1);
             seismic_mma_m16n8k16_f16(state[2 * pair], wa_low, k0);
             seismic_mma_m16n8k16_f16(state[2 * pair + 1], wa_low, k1);
-            seismic_mma_m16n8k16_f16(state[2 * pair], wa, l0);
-            seismic_mma_m16n8k16_f16(state[2 * pair + 1], wa, l1);
+            if constexpr (Form::SPLIT_KEYS) {
+                u32 lb[4];
+                seismic_ldmatrix_x4_trans(lb, stage.qk + Form::UPDATE_KEYS_LOW + t * QK_PITCH + c);
+                const u32 l0[2] = {lb[0], lb[1]}, l1[2] = {lb[2], lb[3]};
+                seismic_mma_m16n8k16_f16(state[2 * pair], wa, l0);
+                seismic_mma_m16n8k16_f16(state[2 * pair + 1], wa, l1);
+            }
         }
         __syncthreads();
     }

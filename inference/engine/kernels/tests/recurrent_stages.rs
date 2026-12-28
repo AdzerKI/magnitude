@@ -1368,6 +1368,10 @@ fn model(case: &Case, native: Native) -> Modelled {
             x
         }
     };
+    let cuda = matches!(native, Native::Chunk(BackendName::Cuda));
+    let row_element = |x: f32| if cuda && dw == 1 { single(x) } else { x };
+    let state_element = |x: f32| if cuda { single(x) } else { split(x) };
+    let solve_element = |x: f32| if cuda { split(x) } else { single(x) };
     let mut raw = vec![0.0f32; case.rows * nv * w];
     let mut published = vec![None; g.banks];
     let mut first = 0;
@@ -1414,6 +1418,8 @@ fn model(case: &Case, native: Native) -> Modelled {
             };
             let mut chunked_end = 0;
             for (seg_start, seg_end) in wy_segments {
+                let q = |row: usize, c: usize| row_element(q(row, c));
+                let k = |row: usize, c: usize| row_element(k(row, c));
                 let mut start = seg_start;
                 while start < seg_end {
                     let n = piece.min(seg_end - start);
@@ -1467,7 +1473,7 @@ fn model(case: &Case, native: Native) -> Modelled {
                             let (mut x, mut yy) = (0.0f32, 0.0f32);
                             for c in 0..w {
                                 let scale = if dw == 1 { 1.0 } else { gamma_of(t, c) };
-                                x = (split(s[c]) * split(k(start + t, c) * scale)).mul_add(1.0, x);
+                                x = (state_element(s[c]) * split(k(start + t, c) * scale)).mul_add(1.0, x);
                                 yy = (single(s[c]) * single(q(start + t, c) * scale)).mul_add(1.0, yy);
                             }
                             let outer = if dw == 1 { gamma_of(t, 0) } else { 1.0 };
@@ -1475,7 +1481,7 @@ fn model(case: &Case, native: Native) -> Modelled {
                             y[t] = yy * outer;
                         }
                         let u: Vec<f32> = (0..n)
-                            .map(|t| (0..=t).fold(0.0f32, |sum, r| split(z[r]).mul_add(single(tb[t][r]), sum)))
+                            .map(|t| (0..=t).fold(0.0f32, |sum, r| split(z[r]).mul_add(solve_element(tb[t][r]), sum)))
                             .collect();
                         for t in 0..n {
                             let out = (0..=t).fold(y[t], |sum, r| single(d[t][r]).mul_add(single(u[r]), sum));

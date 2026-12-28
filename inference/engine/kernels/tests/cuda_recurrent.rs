@@ -469,8 +469,8 @@ fn cuda_chunk_every_catalog_value_head_count_matches_the_host_model() {
 }
 
 /// The CUDA entries for the per-channel checks. The step is the sequential F32
-/// form. The chunk runs its state products on f16 operands (keys and state
-/// as high + low pairs), with the decays inside the operands (Q o exp G,
+/// form. The chunk runs its state products on f16 operands (keys as high +
+/// low pairs, the state as one), with the decays inside the operands (Q o exp G,
 /// K o exp G, K o exp(G_last - G)) instead of F32 row factors after them;
 /// `recurrent_bound` derives its bounds from those roundings.
 fn cuda_per_channel_entries(device: &Device) -> PerChannelEntries<'_> {
