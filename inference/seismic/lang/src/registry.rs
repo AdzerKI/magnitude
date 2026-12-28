@@ -7185,11 +7185,11 @@ mod tests {
     /// source of one plane's packets are its bytes.
     #[test]
     fn a_grid_source_converts_as_its_gathered_packets() {
-        for source in [
-            "gguf_f8_e4m3_e8m0_1x32",
-            "gguf_f8_e4m3_e8m0_32x32",
-            "gguf_f8_e4m3_f32_128x128",
-            "gguf_i8_f32_row",
+        for (source, nan_codes) in [
+            ("gguf_f8_e4m3_e8m0_1x32", true),
+            ("gguf_f8_e4m3_e8m0_32x32", true),
+            ("gguf_f8_e4m3_f32_128x128", true),
+            ("gguf_i8_f32_row", false),
         ] {
             let source = representation(source).unwrap();
             let layout = external_packet(source).unwrap();
@@ -7228,7 +7228,7 @@ mod tests {
                 for matrix in 0..matrices {
                     let codes = (matrix * tensor.bytes) as usize..(matrix * tensor.bytes + codes) as usize;
                     for (finite, byte) in finite[codes.clone()].iter().zip(&bytes[codes]) {
-                        let expected = if byte & 0x7f == 0x7f { byte & !1 } else { *byte };
+                        let expected = if nan_codes && byte & 0x7f == 0x7f { byte & !1 } else { *byte };
                         assert_eq!(*finite, expected, "only a NaN code changes");
                     }
                 }

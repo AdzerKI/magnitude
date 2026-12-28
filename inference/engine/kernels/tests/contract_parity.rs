@@ -1017,6 +1017,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         select_unit_segments,
         up_choice,
         apply_static_rht,
+        apply_inverse_static_rht,
         gated_delta_project_impl,
         gated_delta_splice_ab,
         glu_rows,
