@@ -135,19 +135,15 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
         const float *from = residual + rows(m) * residual_stride + n;
         const float *own = inject + m * inject_stride;
         const element::Out<element::F32> to = out.offset(m * stride + n);
-        float streams[STREAMS];
-#pragma unroll
-        for (u32 s = 0; s < STREAMS; ++s)
-            streams[s] = from[s * width];
         if constexpr (!COMBED) {
-            float inj[STREAMS];
 #pragma unroll
             for (u32 s = 0; s < STREAMS; ++s)
-                inj[s] = own[s];
-#pragma unroll
-            for (u32 s = 0; s < STREAMS; ++s)
-                to.put(s * width, streams[s] + y * inj[s]);
+                to.put(s * width, from[s * width] + y * own[s]);
         } else {
+            float streams[STREAMS];
+#pragma unroll
+            for (u32 s = 0; s < STREAMS; ++s)
+                streams[s] = from[s * width];
             const float *comb = own + STREAMS;
 #pragma unroll
             for (u32 d = 0; d < STREAMS; ++d) {
@@ -172,30 +168,22 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
         const bool aligned =
             ((reinterpret_cast<u64>(residual + source) | reinterpret_cast<u64>(out.stored(target))) & 7u) == 0 &&
             ((source | target) & 1u) == 0 && (STREAMS == 1 || (width & 1u) == 0);
-        float2 streams[STREAMS];
-        if (aligned) {
-#pragma unroll
-            for (u32 s = 0; s < STREAMS; ++s)
-                streams[s] = *reinterpret_cast<const float2 *>(residual + source + s * width);
-        } else {
-            const float *from = residual + source;
-#pragma unroll
-            for (u32 s = 0; s < STREAMS; ++s) {
-                const u64 offset = s * width;
-                streams[s] = make_float2(from[offset], from[offset + 1]);
-            }
-        }
         if constexpr (!COMBED) {
+            if (aligned) {
 #pragma unroll
-            for (u32 s = 0; s < STREAMS; ++s) {
-                const float out0 = streams[s].x + y0 * inj[s];
-                const float out1 = streams[s].y + y1 * inj[s];
-                const u64 offset = s * width;
-                if (aligned) {
-                    out.put2(target + offset, out0, out1);
-                } else {
-                    out.put(target + offset, out0);
-                    out.put(target + offset + 1, out1);
+                for (u32 s = 0; s < STREAMS; ++s) {
+                    const u64 offset = s * width;
+                    const float2 base = *reinterpret_cast<const float2 *>(residual + source + offset);
+                    out.put2(target + offset, base.x + y0 * inj[s], base.y + y1 * inj[s]);
+                }
+            } else {
+                const float *from = residual + source;
+                const element::Out<element::F32> to = out.offset(target);
+#pragma unroll
+                for (u32 s = 0; s < STREAMS; ++s) {
+                    const u64 offset = s * width;
+                    to.put(offset, from[offset] + y0 * inj[s]);
+                    to.put(offset + 1, from[offset + 1] + y1 * inj[s]);
                 }
             }
         } else {
@@ -204,6 +192,19 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
 #pragma unroll
             for (u32 i = 0; i < STREAMS * STREAMS; ++i)
                 comb[i] = comb_ptr[i];
+            float2 streams[STREAMS];
+            if (aligned) {
+#pragma unroll
+                for (u32 s = 0; s < STREAMS; ++s)
+                    streams[s] = *reinterpret_cast<const float2 *>(residual + source + s * width);
+            } else {
+                const float *from = residual + source;
+#pragma unroll
+                for (u32 s = 0; s < STREAMS; ++s) {
+                    const u64 offset = s * width;
+                    streams[s] = make_float2(from[offset], from[offset + 1]);
+                }
+            }
 #pragma unroll
             for (u32 d = 0; d < STREAMS; ++d) {
                 float mixed0 = 0.0f;
@@ -321,16 +322,9 @@ __device__ __forceinline__ void routed_join(element::Out<element::F32> out, cons
     if constexpr (!INJECTED) {
         out.put(n, residual[n] + selected + shared);
     } else {
-        const float total = selected + shared;
-        float base[STREAMS], gain[STREAMS];
-#pragma unroll
-        for (u32 s = 0; s < STREAMS; ++s) {
-            base[s] = residual[s * width + n];
-            gain[s] = inject[s];
-        }
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s)
-            out.put(s * width + n, base[s] + total * gain[s]);
+            out.put(s * width + n, residual[s * width + n] + (selected + shared) * inject[s]);
     }
 }
 
@@ -356,21 +350,15 @@ __device__ __forceinline__ void routed_join_pair(element::Out<element::F32> out,
     } else {
         const float total0 = selected0 + shared0;
         const float total1 = selected1 + shared1;
-        float2 base[STREAMS];
-        float gain[STREAMS];
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s) {
+            const float gain = inject[s];
             const u64 at = s * width + n;
-            gain[s] = inject[s];
-            base[s] = ((reinterpret_cast<u64>(residual + at) & 7u) == 0u)
-                          ? *reinterpret_cast<const float2 *>(residual + at)
-                          : make_float2(residual[at], residual[at + 1]);
-        }
-#pragma unroll
-        for (u32 s = 0; s < STREAMS; ++s) {
-            const u64 at = s * width + n;
-            const float y0 = base[s].x + total0 * gain[s];
-            const float y1 = base[s].y + total1 * gain[s];
+            const float2 base = ((reinterpret_cast<u64>(residual + at) & 7u) == 0u)
+                                    ? *reinterpret_cast<const float2 *>(residual + at)
+                                    : make_float2(residual[at], residual[at + 1]);
+            const float y0 = base.x + total0 * gain;
+            const float y1 = base.y + total1 * gain;
             if ((reinterpret_cast<u64>(out.stored(at)) & 7u) == 0u) {
                 out.put2(at, y0, y1);
             } else {
@@ -407,21 +395,15 @@ __device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out,
         const float total1 = selected.y + shared.y;
         const float total2 = selected.z + shared.z;
         const float total3 = selected.w + shared.w;
-        float4 base[STREAMS];
-        float gain[STREAMS];
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s) {
+            const float gain = inject[s];
             const u64 at = s * width + n;
-            gain[s] = inject[s];
-            base[s] = ((reinterpret_cast<u64>(residual + at) & 15u) == 0u)
-                          ? *reinterpret_cast<const float4 *>(residual + at)
-                          : make_float4(residual[at], residual[at + 1], residual[at + 2], residual[at + 3]);
-        }
-#pragma unroll
-        for (u32 s = 0; s < STREAMS; ++s) {
-            const u64 at = s * width + n;
-            const float result[4] = {base[s].x + total0 * gain[s], base[s].y + total1 * gain[s],
-                                     base[s].z + total2 * gain[s], base[s].w + total3 * gain[s]};
+            const float4 base = ((reinterpret_cast<u64>(residual + at) & 15u) == 0u)
+                                    ? *reinterpret_cast<const float4 *>(residual + at)
+                                    : make_float4(residual[at], residual[at + 1], residual[at + 2], residual[at + 3]);
+            const float result[4] = {base.x + total0 * gain, base.y + total1 * gain, base.z + total2 * gain,
+                                     base.w + total3 * gain};
             if ((reinterpret_cast<u64>(out.stored(at)) & 15u) == 0u) {
                 out.put_span<4>(at, result);
             } else {
