@@ -344,6 +344,11 @@ in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator
 `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
 `enable_thinking: false` (#918).
 
+Patch 0060 makes a Gemma 4 reply constrained by a JSON schema or a required call start directly after
+the thought its generation prompt closes. Patch 0057 matched the closed prefix as the start of the
+reply and left the optional thought after it, so with `enable_thinking: false` the grammar admitted a
+second, unconstrained thought. The parser and the grammar now read none there.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
