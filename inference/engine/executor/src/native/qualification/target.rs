@@ -667,8 +667,9 @@ fn qualify_dense(
     let input = rows.input(charges, 1, hidden, "target_dense", &label)?;
     let norm = rows.norm(charges, binding.norm, hidden, "target_dense", &label)?;
     let residual_values = vec![1.0_f32; rows.residual_width(hidden) as usize];
-    let residual = semantic_f32(
+    let residual = residual_rows(
         charges,
+        rows.streams,
         &[1, rows.residual_width(hidden)],
         &residual_values,
         "target_dense",
@@ -769,7 +770,7 @@ fn qualify_dense(
             ));
         }
     };
-    require_f32_values(&result, &residual_values, "dense_output", &label)
+    require_residual_rows(&result, rows.streams, &residual_values, "dense_output", &label)
 }
 
 /// What a recurrent layer's entries read: the model's recurrent geometry
@@ -827,8 +828,9 @@ impl RecurrentFixture {
         let norm = project_rows.norm(charges, binding.norm, hidden, entry, label)?;
         let input = project_rows.input(charges, 1, hidden, entry, label)?;
         let residual_values = vec![1.0_f32; rows.residual_width(hidden) as usize];
-        let residual = semantic_f32(
+        let residual = residual_rows(
             charges,
+            rows.streams,
             &[1, rows.residual_width(hidden)],
             &residual_values,
             entry,
@@ -944,7 +946,7 @@ fn qualify_recurrent(
         })
         .map_err(|error| qualification_dynamic("attention_output", label, error))?
         .value;
-    require_f32_values(&result, &fixture.residual_values, "attention_output", label)
+    require_residual_rows(&result, rows.streams, &fixture.residual_values, "attention_output", label)
 }
 
 /// A Gated DeltaNet layer's projection, its step (`step`'s form) and its
@@ -1547,7 +1549,7 @@ pub(super) fn qualify_routed(
         let at = seismic::Dim::from(rows);
         let width = sublayer.residual_width(h);
         let values = vec![1.0_f32; (rows * width) as usize];
-        let residual = semantic_f32(charges, &[rows, width], &values, "target_routed", &label)?;
+        let residual = residual_rows(charges, sublayer.streams, &[rows, width], &values, "target_routed", &label)?;
         let input = sublayer.input(charges, rows, h, "target_routed", &label)?;
         let inject = sublayer.inject(charges, rows, "target_routed", &label)?;
         let mut routes = zeros(Element::i32(), &[rows, k])?;
@@ -1788,7 +1790,7 @@ pub(super) fn qualify_routed(
                 .map_err(|error| qualification_dynamic("routed_combine", &label, error))?
                 .value
         };
-        require_f32_values(&result, &values, "qwen_routed", &label)?;
+        require_residual_rows(&result, sublayer.streams, &values, "qwen_routed", &label)?;
     }
     Ok(())
 }

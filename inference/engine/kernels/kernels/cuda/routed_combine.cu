@@ -61,11 +61,13 @@ struct FastDiv32 {
     }
 };
 
+using Joined = residual_rows::Element<SEISMIC_DIM_SN>;
+
 struct CombineEpi {
     using CoalescedStageElement = Act;
-    element::Out<element::F32> out;
+    element::Out<Joined> out;
     projection::u64 out_stride;
-    const float *residual;
+    const Joined::storage *residual;
     projection::u64 residual_stride;
     const projection::u8 *__restrict__ expert_output;
     FastDiv32 tile_div;
@@ -106,7 +108,7 @@ struct CombineEpi {
 
         for (projection::u32 local_m = warp; local_m < block_live_rows; local_m += WARPS) {
             const projection::u32 m = static_cast<projection::u32>(m0 + local_m);
-            const float *residual_row = residual + (projection::u64)m * residual_stride;
+            const Joined::storage *residual_row = residual + (projection::u64)m * residual_stride;
             const float *inject_row = inject + (projection::u64)m * inject_stride;
             Quad base;
             if (full4)
@@ -447,8 +449,9 @@ __global__ void routed_combine_down(SEISMIC_KERNEL_PARAMS) {
     extern __shared__ uint4 dynamic_shared[];
     if (blockIdx.x >= projection::gemm_columns(SEISMIC_DIM_H))
         return;
-    const CombineEpi epi{SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
-                         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)), SEISMIC_RESIDUAL_STRIDE_0,
+    const CombineEpi epi{SEISMIC_RESULT_0_OUT.as<Joined>(), residual_rows::pitch<Joined>(SEISMIC_RESULT_0_STRIDE_0),
+                         residual_rows::over<Joined>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)),
+                         residual_rows::pitch<Joined>(SEISMIC_RESIDUAL_STRIDE_0),
                          SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_OUTPUT), FastDiv32::make((projection::u32)SEISMIC_DIM_T),
                          SEISMIC_EXPERT_OUTPUT_STRIDE_0, SEISMIC_EXPERT_OUTPUT_STRIDE_1,
                          reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,

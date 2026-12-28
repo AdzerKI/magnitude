@@ -342,10 +342,10 @@ struct MixInject {
 // A mix site's per-stream partials (`stream_mix_up`): column n of stream
 // n / width gated by its projection,
 // out[m, n] = sigmoid(projection) * x[m, n] * inverse[m, n / width] * w[n] / S (F32).
-template <class NORM, u64 WIDTH = 0> struct Mix {
+template <class NORM, u64 WIDTH = 0, class E = element::F32> struct Mix {
     element::Out<element::F32> out;
     u64 stride;
-    const float *x;
+    const typename E::storage *x;
     u64 x_stride;
     const float *inverse;
     u64 inverse_stride;
@@ -365,15 +365,11 @@ template <class NORM, u64 WIDTH = 0> struct Mix {
     }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float projected, float) const {
         const float inv = inverse[m * inverse_stride + stream_of(n)];
-        out.put(m * stride + n, eval_lane(projected, x[m * x_stride + n], inv, element::at<NORM>(norm, n)));
+        out.put(m * stride + n, eval_lane(projected, E::load(x[m * x_stride + n]), inv, element::at<NORM>(norm, n)));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float p0, float p1, float, float) const {
         const float inv = inverse[m * inverse_stride + stream_of(n)];
-        const u64 x_at = m * x_stride + n;
-        const float *x_ptr = x + x_at;
-        const float2 xv = ((reinterpret_cast<u64>(x_ptr) & 7u) == 0u)
-                              ? *reinterpret_cast<const float2 *>(x_ptr)
-                              : make_float2(x_ptr[0], x_ptr[1]);
+        const float2 xv = residual_rows::load2<E>(x + m * x_stride + n);
         float n0, n1;
         if constexpr (NORM::bytes == 2) {
             const u8 *n_ptr = norm + n * 2u;
@@ -427,12 +423,12 @@ template <class NORM, u64 WIDTH = 0> struct Mix {
                 continue;
             const u32 m = static_cast<u32>(m0 + r);
             const float *p_ptr = s_f32 + r * pitch + col;
-            const float *x_ptr = x + (u64)m * x_stride + n;
+            const typename E::storage *x_ptr = x + (u64)m * x_stride + n;
             const u8 *out_ptr = out.stored((u64)m * stride + n);
-            if (same_stream4 && ((reinterpret_cast<u64>(x_ptr) | reinterpret_cast<u64>(out_ptr)) & 15ull) == 0ull) {
+            if (same_stream4 && residual_rows::aligned<E, 4>(x_ptr) && residual_rows::aligned<element::F32, 4>(out_ptr)) {
                 const float inv = inverse[(u64)m * inverse_stride + stream_of(n)];
                 const float4 p = *reinterpret_cast<const float4 *>(p_ptr);
-                const float4 xv = *reinterpret_cast<const float4 *>(x_ptr);
+                const float4 xv = residual_rows::read4<E>(x_ptr);
                 float4 y;
                 y.x = eval_lane(p.x, xv.x, inv, nv[0]);
                 y.y = eval_lane(p.y, xv.y, inv, nv[1]);

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <seismic/element.cuh>
+#include "../core/residual.cuh"
 
 namespace projection {
 
@@ -116,10 +117,11 @@ template <class A, class Rows, class Round = StaticRound<A>> struct Residual {
 // or (COMBED) the streams mixed by the comb that follows the inject values,
 //   out[m, d * width + n] = sum_s comb[m, s, d] residual[rows(m), s * width + n] + round(projection) * inject[m, d].
 template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRound<A>> struct Scatter {
-    const float *residual;
+    using E = residual_rows::Element<STREAMS>;
+    const typename E::storage *residual;
     u64 residual_stride;
     Rows rows;
-    element::Out<element::F32> out;
+    element::Out<E> out;
     u64 stride;
     const float *inject;
     u64 inject_stride;
@@ -132,18 +134,18 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
     }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float value, float) const {
         const float y = round(value);
-        const float *from = residual + rows(m) * residual_stride + n;
+        const typename E::storage *from = residual + rows(m) * residual_stride + n;
         const float *own = inject + m * inject_stride;
-        const element::Out<element::F32> to = out.offset(m * stride + n);
+        const element::Out<E> to = out.offset(m * stride + n);
         if constexpr (!COMBED) {
 #pragma unroll
             for (u32 s = 0; s < STREAMS; ++s)
-                to.put(s * width, from[s * width] + y * own[s]);
+                to.put(s * width, E::load(from[s * width]) + y * own[s]);
         } else {
             float streams[STREAMS];
 #pragma unroll
             for (u32 s = 0; s < STREAMS; ++s)
-                streams[s] = from[s * width];
+                streams[s] = E::load(from[s * width]);
             const float *comb = own + STREAMS;
 #pragma unroll
             for (u32 d = 0; d < STREAMS; ++d) {
@@ -165,25 +167,25 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s)
             inj[s] = own[s];
-        const bool aligned =
-            ((reinterpret_cast<u64>(residual + source) | reinterpret_cast<u64>(out.stored(target))) & 7u) == 0 &&
-            ((source | target) & 1u) == 0 && (STREAMS == 1 || (width & 1u) == 0);
+        const bool aligned = residual_rows::aligned<E, 2>(residual + source) &&
+                             residual_rows::aligned<E, 2>(out.stored(target)) && ((source | target) & 1u) == 0 &&
+                             (STREAMS == 1 || (width & 1u) == 0);
         if constexpr (!COMBED) {
             if (aligned) {
 #pragma unroll
                 for (u32 s = 0; s < STREAMS; ++s) {
                     const u64 offset = s * width;
-                    const float2 base = *reinterpret_cast<const float2 *>(residual + source + offset);
+                    const float2 base = residual_rows::read2<E>(residual + source + offset);
                     out.put2(target + offset, base.x + y0 * inj[s], base.y + y1 * inj[s]);
                 }
             } else {
-                const float *from = residual + source;
-                const element::Out<element::F32> to = out.offset(target);
+                const typename E::storage *from = residual + source;
+                const element::Out<E> to = out.offset(target);
 #pragma unroll
                 for (u32 s = 0; s < STREAMS; ++s) {
                     const u64 offset = s * width;
-                    to.put(offset, from[offset] + y0 * inj[s]);
-                    to.put(offset + 1, from[offset + 1] + y1 * inj[s]);
+                    to.put(offset, E::load(from[offset]) + y0 * inj[s]);
+                    to.put(offset + 1, E::load(from[offset + 1]) + y1 * inj[s]);
                 }
             }
         } else {
@@ -196,13 +198,13 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
             if (aligned) {
 #pragma unroll
                 for (u32 s = 0; s < STREAMS; ++s)
-                    streams[s] = *reinterpret_cast<const float2 *>(residual + source + s * width);
+                    streams[s] = residual_rows::read2<E>(residual + source + s * width);
             } else {
-                const float *from = residual + source;
+                const typename E::storage *from = residual + source;
 #pragma unroll
                 for (u32 s = 0; s < STREAMS; ++s) {
                     const u64 offset = s * width;
-                    streams[s] = make_float2(from[offset], from[offset + 1]);
+                    streams[s] = make_float2(E::load(from[offset]), E::load(from[offset + 1]));
                 }
             }
 #pragma unroll
@@ -239,21 +241,17 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s)
             inj[s] = own[s];
-        const bool aligned =
-            ((reinterpret_cast<u64>(residual + source) | reinterpret_cast<u64>(out.stored(target))) & 15u) == 0 &&
-            (STREAMS == 1 || (width & 3u) == 0);
+        const bool aligned = residual_rows::aligned<E, 4>(residual + source) &&
+                             residual_rows::aligned<E, 4>(out.stored(target)) && (STREAMS == 1 || (width & 3u) == 0);
         float4 streams[STREAMS];
         if (aligned) {
 #pragma unroll
             for (u32 s = 0; s < STREAMS; ++s)
-                streams[s] = *reinterpret_cast<const float4 *>(residual + source + s * width);
+                streams[s] = residual_rows::read4<E>(residual + source + s * width);
         } else {
-            const float *from = residual + source;
 #pragma unroll
-            for (u32 s = 0; s < STREAMS; ++s) {
-                const u64 offset = s * width;
-                streams[s] = make_float4(from[offset], from[offset + 1], from[offset + 2], from[offset + 3]);
-            }
+            for (u32 s = 0; s < STREAMS; ++s)
+                streams[s] = residual_rows::load4<E>(residual + source + s * width);
         }
         if constexpr (!COMBED) {
 #pragma unroll
@@ -262,7 +260,7 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
                                          streams[s].z + y2 * inj[s], streams[s].w + y3 * inj[s]};
                 const u64 offset = s * width;
                 if (aligned) {
-                    out.put_span<4>(target + offset, result);
+                    out.template put_span<4>(target + offset, result);
                 } else {
                     out.put(target + offset, result[0]);
                     out.put(target + offset + 1, result[1]);
@@ -294,7 +292,7 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
                                          mixed3 + y3 * inj[d]};
                 const u64 offset = d * width;
                 if (aligned) {
-                    out.put_span<4>(target + offset, result);
+                    out.template put_span<4>(target + offset, result);
                 } else {
                     out.put(target + offset, result[0]);
                     out.put(target + offset + 1, result[1]);
@@ -317,36 +315,31 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
 // for each of the STREAMS streams residual[s] + (selected + shared) * inject[s].
 // `out` and `residual` point at the row, `inject` at its inject values.
 template <u32 STREAMS, bool INJECTED>
-__device__ __forceinline__ void routed_join(element::Out<element::F32> out, const float *residual, const float *inject, u64 width, u64 n,
-                                            float selected, float shared) {
+__device__ __forceinline__ void routed_join(element::Out<residual_rows::Element<STREAMS>> out,
+                                            const typename residual_rows::Element<STREAMS>::storage *residual,
+                                            const float *inject, u64 width, u64 n, float selected, float shared) {
+    using E = residual_rows::Element<STREAMS>;
     if constexpr (!INJECTED) {
-        out.put(n, residual[n] + selected + shared);
+        out.put(n, E::load(residual[n]) + selected + shared);
     } else {
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s)
-            out.put(s * width + n, residual[s * width + n] + (selected + shared) * inject[s]);
+            out.put(s * width + n, E::load(residual[s * width + n]) + (selected + shared) * inject[s]);
     }
 }
 
 // Adjacent columns n and n + 1 joining their row's residual (`routed_combine`
-// epilogue pair): `float2` residual loads and `out.put2` stores when 8-byte
-// aligned, hoisting `inject[s]` once per pair.
+// epilogue pair): paired residual loads and `out.put2` stores where aligned,
+// hoisting `inject[s]` once per pair.
 template <u32 STREAMS, bool INJECTED>
-__device__ __forceinline__ void routed_join_pair(element::Out<element::F32> out, const float *residual,
+__device__ __forceinline__ void routed_join_pair(element::Out<residual_rows::Element<STREAMS>> out,
+                                                 const typename residual_rows::Element<STREAMS>::storage *residual,
                                                  const float *inject, u64 width, u64 n, float selected0,
                                                  float selected1, float shared0, float shared1) {
+    using E = residual_rows::Element<STREAMS>;
     if constexpr (!INJECTED) {
-        const float2 base = ((reinterpret_cast<u64>(residual + n) & 7u) == 0u)
-                                ? *reinterpret_cast<const float2 *>(residual + n)
-                                : make_float2(residual[n], residual[n + 1]);
-        const float y0 = base.x + selected0 + shared0;
-        const float y1 = base.y + selected1 + shared1;
-        if ((reinterpret_cast<u64>(out.stored(n)) & 7u) == 0u) {
-            out.put2(n, y0, y1);
-        } else {
-            out.put(n, y0);
-            out.put(n + 1, y1);
-        }
+        const float2 base = residual_rows::load2<E>(residual + n);
+        out.put2(n, base.x + selected0 + shared0, base.y + selected1 + shared1);
     } else {
         const float total0 = selected0 + shared0;
         const float total1 = selected1 + shared1;
@@ -354,35 +347,24 @@ __device__ __forceinline__ void routed_join_pair(element::Out<element::F32> out,
         for (u32 s = 0; s < STREAMS; ++s) {
             const float gain = inject[s];
             const u64 at = s * width + n;
-            const float2 base = ((reinterpret_cast<u64>(residual + at) & 7u) == 0u)
-                                    ? *reinterpret_cast<const float2 *>(residual + at)
-                                    : make_float2(residual[at], residual[at + 1]);
-            const float y0 = base.x + total0 * gain;
-            const float y1 = base.y + total1 * gain;
-            if ((reinterpret_cast<u64>(out.stored(at)) & 7u) == 0u) {
-                out.put2(at, y0, y1);
-            } else {
-                out.put(at, y0);
-                out.put(at + 1, y1);
-            }
+            const float2 base = residual_rows::load2<E>(residual + at);
+            out.put2(at, base.x + total0 * gain, base.y + total1 * gain);
         }
     }
 }
 
-// Four adjacent columns n .. n + 3 joining their row's residual: `float4`
-// residual loads and `out.put_span<4>` stores when 16-byte aligned, hoisting
-// `inject[s]` once per quad.
+// Four adjacent columns n .. n + 3 joining their row's residual: vector
+// residual loads and stores where aligned, hoisting `inject[s]` once per quad.
 template <u32 STREAMS, bool INJECTED> struct ResidualQuad {
+    using E = residual_rows::Element<STREAMS>;
     float4 base[STREAMS];
     float gain[STREAMS];
-    __device__ __forceinline__ static ResidualQuad read(const float *residual, const float *inject, u64 width, u64 n) {
+    __device__ __forceinline__ static ResidualQuad read(const typename E::storage *residual, const float *inject,
+                                                        u64 width, u64 n) {
         ResidualQuad quad;
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s) {
-            const u64 at = s * width + n;
-            quad.base[s] = ((reinterpret_cast<u64>(residual + at) & 15u) == 0u)
-                               ? *reinterpret_cast<const float4 *>(residual + at)
-                               : make_float4(residual[at], residual[at + 1], residual[at + 2], residual[at + 3]);
+            quad.base[s] = residual_rows::load4<E>(residual + s * width + n);
             quad.gain[s] = INJECTED ? inject[s] : 1.0f;
         }
         return quad;
@@ -390,21 +372,14 @@ template <u32 STREAMS, bool INJECTED> struct ResidualQuad {
 };
 
 template <u32 STREAMS, bool INJECTED>
-__device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out,
+__device__ __forceinline__ void routed_join_quad(element::Out<residual_rows::Element<STREAMS>> out,
                                                  const ResidualQuad<STREAMS, INJECTED> &quad, u64 width, u64 n,
                                                  float4 selected, float4 shared) {
     if constexpr (!INJECTED) {
         const float4 base = quad.base[0];
         const float result[4] = {base.x + selected.x + shared.x, base.y + selected.y + shared.y,
                                  base.z + selected.z + shared.z, base.w + selected.w + shared.w};
-        if ((reinterpret_cast<u64>(out.stored(n)) & 15u) == 0u) {
-            out.put_span<4>(n, result);
-        } else {
-            out.put(n, result[0]);
-            out.put(n + 1, result[1]);
-            out.put(n + 2, result[2]);
-            out.put(n + 3, result[3]);
-        }
+        residual_rows::store4(out, n, 1, result);
     } else {
         const float total0 = selected.x + shared.x;
         const float total1 = selected.y + shared.y;
@@ -413,18 +388,10 @@ __device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out,
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s) {
             const float gain = quad.gain[s];
-            const u64 at = s * width + n;
             const float4 base = quad.base[s];
             const float result[4] = {base.x + total0 * gain, base.y + total1 * gain, base.z + total2 * gain,
                                      base.w + total3 * gain};
-            if ((reinterpret_cast<u64>(out.stored(at)) & 15u) == 0u) {
-                out.put_span<4>(at, result);
-            } else {
-                out.put(at, result[0]);
-                out.put(at + 1, result[1]);
-                out.put(at + 2, result[2]);
-                out.put(at + 3, result[3]);
-            }
+            residual_rows::store4(out, s * width + n, 1, result);
         }
     }
 }
@@ -437,7 +404,16 @@ template <class A, class Rows, u32 STREAMS, bool INJECTED, bool COMBED, class Ro
     __device__ static __forceinline__ type make(const float *residual, u64 residual_stride, Rows rows, element::Out<element::F32> out,
                                                 u64 stride, const float *inject, u64 inject_stride, u64 width,
                                                 Round round = {}) {
-        return type{residual, residual_stride, rows, out, stride, inject, inject_stride, width, round};
+        using E = typename type::E;
+        return type{residual_rows::over<E>(reinterpret_cast<const element::u8 *>(residual)),
+                    residual_rows::pitch<E>(residual_stride),
+                    rows,
+                    out.template as<E>(),
+                    residual_rows::pitch<E>(stride),
+                    inject,
+                    inject_stride,
+                    width,
+                    round};
     }
 };
 template <class A, class Rows, class Round> struct OutputOf<A, Rows, 1, false, false, Round> {

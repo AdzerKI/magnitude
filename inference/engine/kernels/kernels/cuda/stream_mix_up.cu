@@ -12,7 +12,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 // The low-rank rows, read in place (or from `rht_staged` when RHT != 0 on
 // non-collapsed paths; the up weight takes no NVFP4 operands).
 using Pro = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using BaseEpi = projection::Mix<ELEMENT_OF(SEISMIC_NORM), SEISMIC_DIM_H>;
+using Hidden = residual_rows::Element<SEISMIC_DIM_S>;
+using BaseEpi = projection::Mix<ELEMENT_OF(SEISMIC_NORM), SEISMIC_DIM_H, Hidden>;
 using Epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), false>::type<BaseEpi>;
 
 #define PROJECTION_M SEISMIC_DIM_M
@@ -47,7 +48,8 @@ using Epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), fal
 #define MIX_UP_MIX                                                                                                   \
     BaseEpi{MIX_UP_EPILOGUE_OUT,                                                                                     \
             MIX_UP_EPILOGUE_STRIDE,                                                                                  \
-            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,            \
+            residual_rows::over<Hidden>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)),                                         \
+            residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0),                                                   \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,          \
             SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_DIM_H, (float)SEISMIC_DIM_S}
 #define MIX_UP_SCALE                                                                                                 \
@@ -62,7 +64,7 @@ using Epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), fal
 template <int NB>
 __device__ __forceinline__ void mix_up_collapsed(
     const seismic_words_t &seismic_words_value, const projection::u8 *low_ptr, projection::u64 low_stride_0,
-    projection::u64 low_stride_1, const projection::u8 *up_weight_ptr, const float *hidden_ptr,
+    projection::u64 low_stride_1, const projection::u8 *up_weight_ptr, const Hidden::storage *hidden_ptr,
     projection::u64 hidden_stride_0, projection::u64 hidden_stride_1, projection::u64 hidden_stride_2,
     const float *inv_ptr, projection::u64 inv_stride_0, projection::u64 inv_stride_1, const projection::u8 *norm_ptr,
     projection::u64 norm_stride_0, projection::u64 norm_stride_1, const projection::u8 *up_scale_ptr,
@@ -184,8 +186,8 @@ __device__ __forceinline__ void mix_up_collapsed(
                 v0 *= up_scale.at(n);
             const u32 local_col = (u32)(n - ((u64)s * H + h0));
             const float nv = local_col < 8u ? nv0 : nv1;
-            const float xv = hidden_ptr[(u64)m * hidden_stride_0 + (u64)s * hidden_stride_1 +
-                                        (h0 + local_col) * hidden_stride_2];
+            const float xv = Hidden::load(hidden_ptr[(u64)m * hidden_stride_0 + (u64)s * hidden_stride_1 +
+                                                     (h0 + local_col) * hidden_stride_2]);
             const float inv = smem_inv[(u64)m * S + s];
             const float normalized = xv * inv * nv;
             const float gate = 1.0f / (1.0f + expf(-v0));
@@ -235,7 +237,8 @@ __launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32,
 __global__ void stream_mix_up_collapsed(SEISMIC_KERNEL_PARAMS) {
     mix_up_collapsed<1>(seismic_words_value, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0,
                         SEISMIC_LOW_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT),
-                        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,
+                        residual_rows::over<Hidden>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)),
+                        residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0),
                         SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2,
                         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,
                         SEISMIC_INVERSE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_0,
@@ -249,7 +252,8 @@ __launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32)
 __global__ void stream_mix_up_collapsed16(SEISMIC_KERNEL_PARAMS) {
     mix_up_collapsed<2>(seismic_words_value, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0,
                         SEISMIC_LOW_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT),
-                        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,
+                        residual_rows::over<Hidden>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)),
+                        residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0),
                         SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2,
                         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,
                         SEISMIC_INVERSE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_0,
@@ -298,8 +302,8 @@ struct Collapse {
                 const float inverse = mix.inverse[m * mix.inverse_stride + s];
                 const float *gates = projected + at / SPANS * pitch + s * COLLAPSED_WIDTH + at % SPANS * 4;
                 float x[4], norm[4];
-                element::span<element::F32, 4, false>(reinterpret_cast<const projection::u8 *>(mix.x),
-                                                      m * mix.x_stride + n, x);
+                element::span<Hidden, 4, false>(reinterpret_cast<const projection::u8 *>(mix.x),
+                                                m * mix.x_stride + n, x);
                 element::span<ELEMENT_OF(SEISMIC_NORM), 4, true>(mix.norm, n, norm);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {

@@ -22,13 +22,15 @@ using Low = projection::MixLow<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 #define INVERSE SEISMIC_RESULT_2_OUT
 
 using Norm = ELEMENT_OF(SEISMIC_NORM);
-using Stream = projection::GroupRms<Norm, projection::AllRows, 1>;
+using Hidden = residual_rows::Element<SEISMIC_DIM_S>;
+using Stream = projection::GroupRms<Norm, projection::AllRows, 1, 0, Hidden>;
 #define PARTIALS reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS))
 #define ARRIVALS reinterpret_cast<unsigned *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ARRIVALS))
 // Stream 0 of the streams' prologue; a GEMV block offsets it to its stream.
 #define STREAM                                                                                            \
     Stream {                                                                                              \
-        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,      \
+        residual_rows::over<Hidden>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)),                                  \
+            residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0),                                        \
             SEISMIC_PTR(SEISMIC_BUFFER_NORM), __uint_as_float((unsigned)SEISMIC_PARAM_EPSILON),            \
             SEISMIC_DIM_H, projection::AllRows{}                                                          \
     }
@@ -90,9 +92,9 @@ static __device__ __forceinline__ void stage_mix_down_inblock(
         for (unsigned m = 0u; m < 8u; ++m) {
             float acc = 0.0f;
             if (m < M) {
-                const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
+                const Hidden::storage *row_ptr = pro.x + pro.rows(m) * pro.stride;
                 for (projection::u64 k = (projection::u64)threadIdx.x * 4ull; k < H; k += step4) {
-                    const float4 v = *reinterpret_cast<const float4 *>(row_ptr + k);
+                    const float4 v = residual_rows::read4<Hidden>(row_ptr + k);
                     acc = seismic_fma_rn(v.x, v.x, acc);
                     acc = seismic_fma_rn(v.y, v.y, acc);
                     acc = seismic_fma_rn(v.z, v.z, acc);
@@ -115,7 +117,7 @@ static __device__ __forceinline__ void stage_mix_down_inblock(
             const element::Out<activation::Act> dst = element::out_over_scratch<activation::Act>(
                 stage_buf + (projection::u64)m * stage_stride * activation::Act::bytes);
             const float inv = shared_inv[m];
-            const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
+            const Hidden::storage *row_ptr = pro.x + pro.rows(m) * pro.stride;
             if constexpr (SEISMIC_STATIC_RHT != 0) {
                 const unsigned warp = threadIdx.x >> 5u;
                 const unsigned lane = threadIdx.x & 31u;
@@ -123,8 +125,8 @@ static __device__ __forceinline__ void stage_mix_down_inblock(
                 for (projection::u64 blk = store_lo + (projection::u64)warp * 256ull; blk < store_hi;
                      blk += (projection::u64)warps * 256ull) {
                     const projection::u64 col = blk + (projection::u64)lane * 8ull;
-                    const float4 v0 = *reinterpret_cast<const float4 *>(row_ptr + col);
-                    const float4 v1 = *reinterpret_cast<const float4 *>(row_ptr + col + 4ull);
+                    const float4 v0 = residual_rows::read4<Hidden>(row_ptr + col);
+                    const float4 v1 = residual_rows::read4<Hidden>(row_ptr + col + 4ull);
                     float lo4[4], hi4[4];
                     pro.value4_from_cached(inv, v0, col, lo4);
                     pro.value4_from_cached(inv, v1, col + 4ull, hi4);
@@ -137,7 +139,7 @@ static __device__ __forceinline__ void stage_mix_down_inblock(
                 }
             } else {
                 for (projection::u64 k = store_lo + (projection::u64)threadIdx.x * 4ull; k < store_hi; k += step4) {
-                    const float4 v = *reinterpret_cast<const float4 *>(row_ptr + k);
+                    const float4 v = residual_rows::read4<Hidden>(row_ptr + k);
                     float vals[4];
                     pro.value4_from_cached(inv, v, k, vals);
                     dst.template put_span<4>(k - store_lo, vals);
@@ -329,7 +331,7 @@ __global__ void stream_mix_down_stage(SEISMIC_KERNEL_PARAMS) {
     const unsigned s = blockIdx.x % static_cast<unsigned>(SEISMIC_DIM_S);
     const unsigned long long offset = static_cast<unsigned long long>(s) * SEISMIC_DIM_H;
     Stream pro = STREAM;
-    pro.x += static_cast<unsigned long long>(m) * SEISMIC_HIDDEN_STRIDE_0 + offset;
+    pro.x += static_cast<unsigned long long>(m) * pro.stride + offset;
     pro.norm += offset * Norm::bytes;
     const element::Out<element::F32> inverse =
         INVERSE.offset(static_cast<unsigned long long>(m) * SEISMIC_RESULT_2_STRIDE_0 +

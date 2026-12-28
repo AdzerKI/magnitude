@@ -6,6 +6,7 @@
 // is one, which leaves each term's bits as the body's.
 #include "lib/core/activation.cuh"
 #include "lib/core/reduce.cuh"
+#include "lib/core/residual.cuh"
 
 using element::u64;
 using element::u8;
@@ -19,7 +20,8 @@ extern "C" __global__ void ngram_gate(SEISMIC_KERNEL_PARAMS) {
     const u64 stream = blockIdx.x;
     const float epsilon = __uint_as_float((unsigned)SEISMIC_PARAM_EPSILON);
     const float *key = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_KEY));
-    const float *hidden = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN));
+    using Hidden = residual_rows::Element<SEISMIC_DIM_S>;
+    const Hidden::storage *hidden = residual_rows::over<Hidden>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN));
     const float *value = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_VALUE));
     const u8 *key_norm = SEISMIC_PTR(SEISMIC_BUFFER_KEY_NORM);
     const u8 *query_norm = SEISMIC_PTR(SEISMIC_BUFFER_QUERY_NORM);
@@ -42,11 +44,12 @@ extern "C" __global__ void ngram_gate(SEISMIC_KERNEL_PARAMS) {
             continue;
         }
         const float *k = key + row * SEISMIC_KEY_STRIDE_0 + stream * SEISMIC_KEY_STRIDE_1;
-        const float *x = hidden + row * SEISMIC_HIDDEN_STRIDE_0 + stream * SEISMIC_HIDDEN_STRIDE_1;
+        const Hidden::storage *x = hidden + row * residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0) +
+                                   stream * SEISMIC_HIDDEN_STRIDE_1;
         const float *v = value + row * SEISMIC_VALUE_STRIDE_0;
         const bool vec_ok = norm_vec &&
                             SEISMIC_KEY_STRIDE_2 == 1ull && (reinterpret_cast<u64>(k) & 15ull) == 0ull &&
-                            SEISMIC_HIDDEN_STRIDE_2 == 1ull && (reinterpret_cast<u64>(x) & 15ull) == 0ull &&
+                            SEISMIC_HIDDEN_STRIDE_2 == 1ull && residual_rows::aligned<Hidden, 4>(x) &&
                             SEISMIC_VALUE_STRIDE_1 == 1ull && (reinterpret_cast<u64>(v) & 15ull) == 0ull;
         float keys = 0.0f;
         float queries = 0.0f;
@@ -56,7 +59,7 @@ extern "C" __global__ void ngram_gate(SEISMIC_KERNEL_PARAMS) {
             const u64 step4 = static_cast<u64>(blockDim.x) * 4ull;
             for (u64 i = static_cast<u64>(threadIdx.x) * 4ull; i < width4; i += step4) {
                 const float4 kv = *reinterpret_cast<const float4 *>(k + i);
-                const float4 xv = *reinterpret_cast<const float4 *>(x + i);
+                const float4 xv = residual_rows::read4<Hidden>(x + i);
                 const float4 vv = *reinterpret_cast<const float4 *>(v + i);
                 float kn[4];
                 element::span<KeyNorm, 4, false>(kn_base, i, kn);
@@ -82,7 +85,7 @@ extern "C" __global__ void ngram_gate(SEISMIC_KERNEL_PARAMS) {
             }
             for (u64 i = width4 + threadIdx.x; i < width; i += blockDim.x) {
                 const float kv = k[i];
-                const float xv = x[i];
+                const float xv = Hidden::load(x[i]);
                 const float vv = v[i];
                 keys = seismic_fma_rn(kv, kv, keys);
                 queries = seismic_fma_rn(xv, xv, queries);
@@ -93,7 +96,7 @@ extern "C" __global__ void ngram_gate(SEISMIC_KERNEL_PARAMS) {
         } else {
             for (u64 i = threadIdx.x; i < width; i += blockDim.x) {
                 const float kv = k[i * SEISMIC_KEY_STRIDE_2];
-                const float xv = x[i * SEISMIC_HIDDEN_STRIDE_2];
+                const float xv = Hidden::load(x[i * SEISMIC_HIDDEN_STRIDE_2]);
                 const float vv = v[i * SEISMIC_VALUE_STRIDE_1];
                 keys = seismic_fma_rn(kv, kv, keys);
                 queries = seismic_fma_rn(xv, xv, queries);

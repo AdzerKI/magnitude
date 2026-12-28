@@ -348,6 +348,7 @@ template <class E> struct Out {
     }
     // The view from element `elements` on.
     __device__ __forceinline__ Out offset(u64 elements) const { return Out(base + elements * E::bytes); }
+    template <class F> __device__ __forceinline__ Out<F> as() const { return element::abi_out<F>(base); }
     // Moves `count` elements of `from`, which an owner stored, to `index` without decoding: the only
     // span bit move into a result.
     __device__ __forceinline__ void move_stored(u64 index, Stored<E> from, u64 count = 1) const {

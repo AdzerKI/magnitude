@@ -7,33 +7,25 @@
 // once per thread before the item and tap loops.
 
 #include "lib/core/activation.cuh"
+#include "lib/core/residual.cuh"
 #include "lib/recurrent/versions.cuh"
 
 namespace ngram {
 
 typedef versions::u64 u64;
+using Hidden = residual_rows::Element<SEISMIC_DIM_S>;
 
 struct Operands {
-    const float *hidden;
+    const Hidden::storage *hidden;
     const float *scales;
     const float *value;
     const versions::u8 *norm;
     const float *convolution;
     element::SlabOut<element::F32> window;
-    element::Out<element::F32> result;
+    element::Out<Hidden> result;
     versions::Slots slots;
     int dilation;
 };
-
-__device__ __forceinline__ void load4_f32(const float *base, u64 stride, float (&out)[4]) {
-    if (stride == 1 && ((reinterpret_cast<u64>(base) & 15u) == 0)) {
-        element::f32_span<4>(base, out);
-    } else {
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            out[i] = base[static_cast<u64>(i) * stride];
-    }
-}
 
 __device__ __forceinline__ void load4_stored(const element::Stored<element::F32> &src, u64 index, u64 stride,
                                              float (&out)[4]) {
@@ -43,17 +35,6 @@ __device__ __forceinline__ void load4_stored(const element::Stored<element::F32>
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             out[i] = src.at(index + static_cast<u64>(i) * stride);
-    }
-}
-
-__device__ __forceinline__ void store4_f32(const element::Out<element::F32> &out, u64 index, u64 stride,
-                                           const float (&values)[4]) {
-    if (stride == 1 && ((reinterpret_cast<u64>(out.stored(index)) & 15u) == 0)) {
-        out.put_span<4>(index, values);
-    } else {
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            out.put(index + static_cast<u64>(i) * stride, values[i]);
     }
 }
 
@@ -77,7 +58,8 @@ __device__ __forceinline__ void u4(const Operands &in, u64 row, u64 stream, u64 
     const float s0 = scales[stream * SEISMIC_SCALES_STRIDE_1];
     const float s1 = scales[(SEISMIC_DIM_S + stream) * SEISMIC_SCALES_STRIDE_1];
     float v[4];
-    load4_f32(in.value + row * SEISMIC_VALUE_STRIDE_0 + col0 * SEISMIC_VALUE_STRIDE_1, SEISMIC_VALUE_STRIDE_1, v);
+    residual_rows::load4<element::F32>(in.value + row * SEISMIC_VALUE_STRIDE_0 + col0 * SEISMIC_VALUE_STRIDE_1,
+                                       SEISMIC_VALUE_STRIDE_1, v);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         gated4[i] = s0 * v[i];
@@ -115,7 +97,7 @@ __device__ __forceinline__ void publish4(const Operands &in, u64 index, u64 stre
             float gated[4];
             float u_val[4];
             u4(in, static_cast<u64>(slot.lo + position), stream, col0, norm4, gated, u_val, seismic_words_value);
-            store4_f32(target, to, SEISMIC_WINDOW_STRIDE_2, u_val);
+            residual_rows::store4(target, to, SEISMIC_WINDOW_STRIDE_2, u_val);
         }
     }
 }
@@ -161,13 +143,16 @@ __device__ __forceinline__ void inject4(const Operands &in, int row, u64 stream,
     const int reach = dilation * (static_cast<int>(SEISMIC_DIM_K) - 1);
     const u64 bank_elements = SEISMIC_WINDOW_STRIDE_0;
     const u64 chan0 = stream * SEISMIC_DIM_H + col0;
-    const float *hidden_ptr = in.hidden + static_cast<u64>(row) * SEISMIC_HIDDEN_STRIDE_0 + chan0 * SEISMIC_HIDDEN_STRIDE_1;
-    const u64 out_idx = static_cast<u64>(row) * SEISMIC_RESULT_0_STRIDE_0 + chan0 * SEISMIC_RESULT_0_STRIDE_1;
+    const Hidden::storage *hidden_ptr = in.hidden +
+                                        static_cast<u64>(row) * residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0) +
+                                        chan0 * SEISMIC_HIDDEN_STRIDE_1;
+    const u64 out_idx = static_cast<u64>(row) * residual_rows::pitch<Hidden>(SEISMIC_RESULT_0_STRIDE_0) +
+                        chan0 * SEISMIC_RESULT_0_STRIDE_1;
     const u64 slot_index = versions::slot_index_of_row(in.slots, row, seismic_words_value);
     if (slot_index == SEISMIC_DIM_B) {
         float residual[4];
-        load4_f32(hidden_ptr, SEISMIC_HIDDEN_STRIDE_1, residual);
-        store4_f32(in.result, out_idx, SEISMIC_RESULT_0_STRIDE_1, residual);
+        residual_rows::load4<Hidden>(hidden_ptr, SEISMIC_HIDDEN_STRIDE_1, residual);
+        residual_rows::store4(in.result, out_idx, SEISMIC_RESULT_0_STRIDE_1, residual);
         return;
     }
     const versions::Slot slot = versions::slot_of(in.slots, slot_index, seismic_words_value);
@@ -195,12 +180,12 @@ __device__ __forceinline__ void inject4(const Operands &in, int row, u64 stream,
     // tap == K - 1 has position == local >= 0 and slot.lo + position == row, so
     // `gated` already holds scales[row, stream] * value[row, col0..col0+4].
     float residual[4];
-    load4_f32(hidden_ptr, SEISMIC_HIDDEN_STRIDE_1, residual);
+    residual_rows::load4<Hidden>(hidden_ptr, SEISMIC_HIDDEN_STRIDE_1, residual);
     float out[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
         out[i] = residual[i] + (gated[i] + sum[i] / (1.0f + expf(-sum[i])));
-    store4_f32(in.result, out_idx, SEISMIC_RESULT_0_STRIDE_1, out);
+    residual_rows::store4(in.result, out_idx, SEISMIC_RESULT_0_STRIDE_1, out);
 }
 
 // Tail channels (1..3) of row `row`.
@@ -210,12 +195,16 @@ __device__ __forceinline__ void inject_tail(const Operands &in, int row, u64 str
     const int reach = dilation * (static_cast<int>(SEISMIC_DIM_K) - 1);
     const u64 bank_elements = SEISMIC_WINDOW_STRIDE_0;
     const u64 chan0 = stream * SEISMIC_DIM_H + col0;
-    const float *hidden_ptr = in.hidden + static_cast<u64>(row) * SEISMIC_HIDDEN_STRIDE_0 + chan0 * SEISMIC_HIDDEN_STRIDE_1;
-    const u64 out_idx = static_cast<u64>(row) * SEISMIC_RESULT_0_STRIDE_0 + chan0 * SEISMIC_RESULT_0_STRIDE_1;
+    const Hidden::storage *hidden_ptr = in.hidden +
+                                        static_cast<u64>(row) * residual_rows::pitch<Hidden>(SEISMIC_HIDDEN_STRIDE_0) +
+                                        chan0 * SEISMIC_HIDDEN_STRIDE_1;
+    const u64 out_idx = static_cast<u64>(row) * residual_rows::pitch<Hidden>(SEISMIC_RESULT_0_STRIDE_0) +
+                        chan0 * SEISMIC_RESULT_0_STRIDE_1;
     const u64 slot_index = versions::slot_index_of_row(in.slots, row, seismic_words_value);
     if (slot_index == SEISMIC_DIM_B) {
         for (u64 i = 0; i < count; ++i)
-            in.result.put(out_idx + i * SEISMIC_RESULT_0_STRIDE_1, hidden_ptr[i * SEISMIC_HIDDEN_STRIDE_1]);
+            in.result.put(out_idx + i * SEISMIC_RESULT_0_STRIDE_1,
+                          Hidden::load(hidden_ptr[i * SEISMIC_HIDDEN_STRIDE_1]));
         return;
     }
     const versions::Slot slot = versions::slot_of(in.slots, slot_index, seismic_words_value);
@@ -247,7 +236,7 @@ __device__ __forceinline__ void inject_tail(const Operands &in, int row, u64 str
         }
     }
     for (u64 i = 0; i < count; ++i) {
-        const float residual = hidden_ptr[i * SEISMIC_HIDDEN_STRIDE_1];
+        const float residual = Hidden::load(hidden_ptr[i * SEISMIC_HIDDEN_STRIDE_1]);
         in.result.put(out_idx + i * SEISMIC_RESULT_0_STRIDE_1,
                       residual + (gated[i] + sum[i] / (1.0f + expf(-sum[i]))));
     }
@@ -263,12 +252,12 @@ extern "C" __global__ void ngram_inject(SEISMIC_KERNEL_PARAMS) {
         return;
     const u64 stream = static_cast<u64>(blockIdx.z);
     const ngram::Operands in{
-        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)),
+        residual_rows::over<ngram::Hidden>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)),
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCALES)),
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_VALUE)),
         SEISMIC_PTR(SEISMIC_BUFFER_NORM),
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_CONVOLUTION)),
-        SEISMIC_OUT_WINDOW, SEISMIC_RESULT_0_OUT, VERSIONS_SLOTS(),
+        SEISMIC_OUT_WINDOW, SEISMIC_RESULT_0_OUT.as<ngram::Hidden>(), VERSIONS_SLOTS(),
         static_cast<int>(static_cast<unsigned>(SEISMIC_PARAM_DILATION))};
     const bool full4 = (SEISMIC_DIM_H % 4 == 0) || (col0 + 4 <= SEISMIC_DIM_H);
     const u64 norm_idx = stream * SEISMIC_NORM_STRIDE_0 + col0 * SEISMIC_NORM_STRIDE_1;

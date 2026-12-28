@@ -143,31 +143,33 @@ template <class E, class Rows> struct Strided {
     }
 };
 
-// Coalesced float4 square sum over `row[0 .. width)` with exact FMA
-// accumulation, falling back to scalar when `row` is not 16-byte aligned.
-__device__ __forceinline__ float row_squares(const float *row, u64 width, u32 first, u32 step) {
+// Coalesced four-element square sum over `row[0 .. width)` with exact FMA
+// accumulation, falling back to scalar when `row` is not aligned to them.
+template <class E = element::F32>
+__device__ __forceinline__ float row_squares(const typename E::storage *row, u64 width, u32 first, u32 step) {
     float total = 0.0f;
-    if ((reinterpret_cast<u64>(row) & 15ull) == 0ull) {
-        const u64 vec_width = width & ~3ull;
+    u64 scalar = 0ull;
+    if (residual_rows::aligned<E, 4>(row)) {
+        scalar = width & ~3ull;
         const u64 step4 = (u64)step * 4ull;
-        for (u64 k = (u64)first * 4ull; k < vec_width; k += step4) {
-            const float4 v = *reinterpret_cast<const float4 *>(row + k);
+        for (u64 k = (u64)first * 4ull; k < scalar; k += step4) {
+            const float4 v = residual_rows::read4<E>(row + k);
             total = seismic_fma_rn(v.x, v.x, total);
             total = seismic_fma_rn(v.y, v.y, total);
             total = seismic_fma_rn(v.z, v.z, total);
             total = seismic_fma_rn(v.w, v.w, total);
         }
-        for (u64 k = vec_width + first; k < width; k += step)
-            total = seismic_fma_rn(row[k], row[k], total);
-    } else {
-        for (u64 k = first; k < width; k += step)
-            total = seismic_fma_rn(row[k], row[k], total);
+    }
+    for (u64 k = scalar + first; k < width; k += step) {
+        const float v = E::load(row[k]);
+        total = seismic_fma_rn(v, v, total);
     }
     return total;
 }
 
 // RMS normalization of an F32 residual: x = round_A(t * rsqrt(sum t^2 / K + eps) * w).
 template <class NORM, class Rows> struct Rms {
+    using Source = element::F32;
     const float *x;
     u64 stride;
     const u8 *norm;
@@ -262,8 +264,9 @@ template <class NORM, class Rows, u64 PARTS> struct Summed {
 // `width` columns each (`group_rms`, `stream_mix_down`), one factor (the
 // stream's inverse) per stream:
 // x = round_A(t[k] * inverse[k / width] * w[k]).
-template <class NORM, class Rows, u32 STREAMS, u64 WIDTH = 0> struct GroupRms {
-    const float *x;
+template <class NORM, class Rows, u32 STREAMS, u64 WIDTH = 0, class E = element::F32> struct GroupRms {
+    using Source = E;
+    const typename E::storage *x;
     u64 stride;
     const u8 *norm;
     float eps;
@@ -282,7 +285,7 @@ template <class NORM, class Rows, u32 STREAMS, u64 WIDTH = 0> struct GroupRms {
             return k / width;
     }
     __device__ __forceinline__ float squares(u32 m, u32 stream, u32 first, u32 step) const {
-        return row_squares(x + rows(m) * stride + stream * width, width, first, step);
+        return row_squares<E>(x + rows(m) * stride + stream * width, width, first, step);
     }
     __device__ __forceinline__ void prepare_row(float *shared, u32 m, float *scratch) const {
 #pragma unroll 1
@@ -293,14 +296,13 @@ template <class NORM, class Rows, u32 STREAMS, u64 WIDTH = 0> struct GroupRms {
         }
     }
     __device__ __forceinline__ float formed(const float *factors, u32 m, u64 k) const {
-        return x[rows(m) * stride + k] * factors[stream_of(k)] * element::at<NORM>(norm, k);
+        return E::load(x[rows(m) * stride + k]) * factors[stream_of(k)] * element::at<NORM>(norm, k);
     }
     __device__ __forceinline__ float value(const float *factors, u32 m, u64 k) const {
         return Act::round(formed(factors, m, k));
     }
     __device__ __forceinline__ bool can_vec4(u32 m) const {
-        const float *row = x + rows(m) * stride;
-        return (width & 3ull) == 0ull && (reinterpret_cast<u64>(row) & 15ull) == 0ull &&
+        return (width & 3ull) == 0ull && residual_rows::aligned<E, 4>(x + rows(m) * stride) &&
                (reinterpret_cast<u64>(norm) & (4 * NORM::bytes - 1)) == 0ull;
     }
     __device__ __forceinline__ void value4_from_cached(float inv, float4 v, u64 k, float (&out)[4]) const {
@@ -312,7 +314,7 @@ template <class NORM, class Rows, u32 STREAMS, u64 WIDTH = 0> struct GroupRms {
         out[3] = Act::round(v.w * inv * w[3]);
     }
     __device__ __forceinline__ void value4(const float *factors, u32 m, u64 k, float (&out)[4]) const {
-        const float4 v = *reinterpret_cast<const float4 *>(x + rows(m) * stride + k);
+        const float4 v = residual_rows::read4<E>(x + rows(m) * stride + k);
         value4_from_cached(factors[stream_of(k)], v, k, out);
     }
 };
@@ -1005,12 +1007,12 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
             (!sliced || ((store_lo & 3ull) == 0ull && (clipped_hi & 3ull) == 0ull))) {
             float4 cached[REG_VECS];
             float total = 0.0f;
-            const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
+            const auto *row_ptr = pro.x + pro.rows(m) * pro.stride;
 #pragma unroll
             for (unsigned i = 0; i < REG_VECS; ++i) {
                 const u64 k = (u64)threadIdx.x * 4ull + (u64)i * step4;
                 if (k < K) {
-                    const float4 v = *reinterpret_cast<const float4 *>(row_ptr + k);
+                    const float4 v = residual_rows::read4<typename Pro::Source>(row_ptr + k);
                     cached[i] = v;
                     total = seismic_fma_rn(v.x, v.x, total);
                     total = seismic_fma_rn(v.y, v.y, total);

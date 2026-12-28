@@ -381,7 +381,7 @@ impl<'a> QualificationView<'a> {
         let value = project(kernels.value.first(), WeightKind::NGramValue, binding.value, h)?;
 
         let streams_values = vec![1.0_f32; (s * h) as usize];
-        let streams = semantic_f32(charges, &[1, s * h], &streams_values, entry, label)?;
+        let streams = residual_rows(charges, s, &[1, s * h], &streams_values, entry, label)?;
         let norm = semantic_ones(charges, binding.norm, &[s, h], entry, label)?;
         let product = binding.gate.product();
         let scales = kernels
@@ -444,7 +444,7 @@ impl<'a> QualificationView<'a> {
                 window.is_some()
             ),
         };
-        require_f32_values(&injected, &streams_values, name, label)?;
+        require_residual_rows(&injected, s, &streams_values, name, label)?;
         Ok(())
     }
 }
@@ -471,7 +471,7 @@ fn qualify_stream_binding(
     let (h, s, r) = (geometry.hidden, geometry.streams, geometry.rank);
     let entry = "target_streams";
     const EPSILON: f32 = 1.0e-5;
-    let streams = semantic_ones(charges, Element::f32(), &[1, s * h], entry, &label)?;
+    let streams = residual_rows(charges, s, &[1, s * h], &vec![1.0; (s * h) as usize], entry, &label)?;
     let hidden = view(&streams, &[1, s, h], entry, &label)?;
     let inverse = 1.0 / (1.0 + EPSILON).sqrt();
     let inverses = vec![inverse; s as usize];
@@ -671,7 +671,7 @@ fn qualify_stream_binding(
     let extracted = kernels
         .extract
         .call(charges, stream_collapse::Args {
-            hidden: &hidden,
+            hidden: &ones(&[1, s, h])?,
             pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
         })
         .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
@@ -686,7 +686,7 @@ fn qualify_stream_binding(
         })
         .map_err(|error| qualification_dynamic("stream_join", &label, error))?
         .value;
-    require_f32_near(&joined, &vec![2.0; (s * h) as usize], "stream_join", &label)
+    require_residual_rows(&joined, s, &vec![2.0; (s * h) as usize], "stream_join", &label)
 }
 
 /// A Sinkhorn binding's entries, on one row of ones streams `[S, H]` with
@@ -886,5 +886,5 @@ fn qualify_widening(
     let copies = (0..s)
         .flat_map(|_| row_values.iter().copied())
         .collect::<Vec<_>>();
-    require_f32_values(&widened, &copies, "repeat_rows", &label)
+    require_residual_rows(&widened, s, &copies, "repeat_rows", &label)
 }

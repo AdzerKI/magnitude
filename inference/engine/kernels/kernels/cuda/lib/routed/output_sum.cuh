@@ -11,6 +11,8 @@
 // ROUTED_PUBLISHED and the answer hooks (`lib/routed/down_sum.cuh` states
 // them).
 
+#define ROUTED_JOINED residual_rows::Element<SEISMIC_DIM_SN>
+
 // Row `row`'s channel `n` over its published projections `row_published`.
 #define ROUTED_OUTPUT_JOIN(row, n, row_published)                                                          \
     do {                                                                                                   \
@@ -23,9 +25,10 @@
                                  selected);                                                                \
         ROUTED_SITE_ADD(row, n, selected)                                                                  \
         projection::routed_join<SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0)>(                                    \
-            SEISMIC_RESULT_0_OUT.offset((row) * SEISMIC_RESULT_0_STRIDE_0),                                \
-            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)) +                        \
-                (row) * SEISMIC_RESIDUAL_STRIDE_0,                                                         \
+            SEISMIC_RESULT_0_OUT.as<ROUTED_JOINED>().offset(                                               \
+                (row) * residual_rows::pitch<ROUTED_JOINED>(SEISMIC_RESULT_0_STRIDE_0)),                   \
+            residual_rows::over<ROUTED_JOINED>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)) +                     \
+                (row) * residual_rows::pitch<ROUTED_JOINED>(SEISMIC_RESIDUAL_STRIDE_0),                    \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)) + (row) * SEISMIC_INJECT_STRIDE_0, \
             join_h, (n), selected,                                                                         \
             routed::load_published<activation::Act>((row_published) + join_k * join_h + (n)) *             \
@@ -81,27 +84,16 @@
             sh2 = svals[2] * join_coeff;                                                                       \
             sh3 = svals[3] * join_coeff;                                                                       \
         }                                                                                                      \
-        const auto join_out = SEISMIC_RESULT_0_OUT.offset(join_row * SEISMIC_RESULT_0_STRIDE_0);               \
-        const float *join_res = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)) +        \
-                                join_row * SEISMIC_RESIDUAL_STRIDE_0;                                          \
-        using JoinResultElem = ELEMENT_OF(SEISMIC_RESULT_0);                                                   \
+        using JoinResultElem = ROUTED_JOINED;                                                                  \
+        const auto join_out = SEISMIC_RESULT_0_OUT.as<JoinResultElem>().offset(                                \
+            join_row * residual_rows::pitch<JoinResultElem>(SEISMIC_RESULT_0_STRIDE_0));                       \
+        const auto *join_res = residual_rows::over<JoinResultElem>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)) +     \
+                               join_row * residual_rows::pitch<JoinResultElem>(SEISMIC_RESIDUAL_STRIDE_0);     \
         if constexpr (SEISMIC_DIM_IN == 0) {                                                                   \
-            const float4 base =                                                                                \
-                ((reinterpret_cast<projection::u64>(join_res + join_n) & 15ull) == 0ull)                       \
-                    ? *reinterpret_cast<const float4 *>(join_res + join_n)                                     \
-                    : make_float4(join_res[join_n], join_res[join_n + 1ull], join_res[join_n + 2ull],          \
-                                  join_res[join_n + 3ull]);                                                    \
+            const float4 base = residual_rows::load4<JoinResultElem>(join_res + join_n);                       \
             const float out4[4] = {(base.x + s0) + sh0, (base.y + s1) + sh1, (base.z + s2) + sh2,              \
                                    (base.w + s3) + sh3};                                                       \
-            if ((reinterpret_cast<projection::u64>(join_out.stored(join_n)) &                                  \
-                 (4ull * JoinResultElem::bytes - 1ull)) == 0ull) {                                             \
-                join_out.put_span<4>(join_n, out4);                                                            \
-            } else {                                                                                           \
-                join_out.put(join_n + 0ull, out4[0]);                                                          \
-                join_out.put(join_n + 1ull, out4[1]);                                                          \
-                join_out.put(join_n + 2ull, out4[2]);                                                          \
-                join_out.put(join_n + 3ull, out4[3]);                                                          \
-            }                                                                                                  \
+            residual_rows::store4(join_out, join_n, 1, out4);                                                  \
         } else {                                                                                               \
             const float *join_inj = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)) +      \
                                     join_row * SEISMIC_INJECT_STRIDE_0;                                        \
@@ -110,22 +102,10 @@
             for (projection::u32 s = 0; s < SEISMIC_DIM_SN; ++s) {                                             \
                 const float gain = join_inj[s];                                                                \
                 const projection::u64 at = (projection::u64)s * join_h + join_n;                               \
-                const float4 base =                                                                            \
-                    ((reinterpret_cast<projection::u64>(join_res + at) & 15ull) == 0ull)                       \
-                        ? *reinterpret_cast<const float4 *>(join_res + at)                                     \
-                        : make_float4(join_res[at], join_res[at + 1ull], join_res[at + 2ull],                  \
-                                      join_res[at + 3ull]);                                                    \
+                const float4 base = residual_rows::load4<JoinResultElem>(join_res + at);                       \
                 const float out4[4] = {base.x + t0 * gain, base.y + t1 * gain, base.z + t2 * gain,             \
                                        base.w + t3 * gain};                                                    \
-                if ((reinterpret_cast<projection::u64>(join_out.stored(at)) &                                  \
-                     (4ull * JoinResultElem::bytes - 1ull)) == 0ull) {                                         \
-                    join_out.put_span<4>(at, out4);                                                            \
-                } else {                                                                                       \
-                    join_out.put(at + 0ull, out4[0]);                                                          \
-                    join_out.put(at + 1ull, out4[1]);                                                          \
-                    join_out.put(at + 2ull, out4[2]);                                                          \
-                    join_out.put(at + 3ull, out4[3]);                                                          \
-                }                                                                                              \
+                residual_rows::store4(join_out, at, 1, out4);                                                  \
             }                                                                                                  \
         }                                                                                                      \
     } while (0)

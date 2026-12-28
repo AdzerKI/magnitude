@@ -193,6 +193,7 @@ pub(super) fn qualify_attention(
 struct AttentionFixture {
     /// The residual row's values, which the block returns.
     residual_values: Vec<f32>,
+    streams: u64,
     residual: Tensor,
     input: Tensor,
     inject: Tensor,
@@ -248,8 +249,9 @@ impl AttentionFixture {
         let residual_values = (0..rows.residual_width(hidden))
             .map(|index| (index % 7) as f32 - 3.0)
             .collect::<Vec<_>>();
-        let residual = semantic_f32(
+        let residual = residual_rows(
             charges,
+            rows.streams,
             &[1, rows.residual_width(hidden)],
             &residual_values,
             ATTENTION,
@@ -334,6 +336,7 @@ impl AttentionFixture {
             .map_err(|error| qualification_dynamic(ATTENTION, label, error))?;
         Ok(Self {
             residual_values,
+            streams: rows.streams,
             residual,
             input,
             inject,
@@ -982,7 +985,7 @@ fn qualify_attention_output(
             ));
         }
     };
-    require_f32_values(&result, &fixture.residual_values, entry, label)
+    require_residual_rows(&result, fixture.streams, &fixture.residual_values, entry, label)
 }
 
 /// A post-norm tail over one row: `source` projected to F32 by zero
@@ -1255,6 +1258,59 @@ pub(super) fn semantic_f32(
         .collect::<Vec<_>>();
     Tensor::from_host(charges, Element::f32(), extents, &bytes)
         .map_err(|error| qualification_dynamic(entry, bindings, error))
+}
+
+pub(super) fn residual_rows(
+    charges: &seismic::Charges,
+    streams: u64,
+    extents: &[u64; 2],
+    values: &[f32],
+    entry: &'static str,
+    bindings: &str,
+) -> Result<Tensor, CatalogFailure> {
+    if streams == 1 {
+        return semantic_f32(charges, extents, values, entry, bindings);
+    }
+    let width = extents[1] as usize;
+    let mut bytes = vec![0_u8; values.len() * 4];
+    for (row, values) in bytes.chunks_exact_mut(width * 4).zip(values.chunks_exact(width)) {
+        for (stored, value) in row.chunks_exact_mut(2).zip(values) {
+            stored.copy_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
+        }
+    }
+    Tensor::from_host(charges, Element::f32(), extents, &bytes)
+        .map_err(|error| qualification_dynamic(entry, bindings, error))
+}
+
+pub(super) fn require_residual_rows(
+    tensor: &Tensor,
+    streams: u64,
+    expected: &[f32],
+    entry: &'static str,
+    bindings: &str,
+) -> Result<(), CatalogFailure> {
+    if streams == 1 {
+        return require_f32_values(tensor, expected, entry, bindings);
+    }
+    let width = tensor.extents()[1] as usize;
+    let bytes = tensor
+        .read_to_host()
+        .map_err(|error| qualification_dynamic(entry, bindings, error))?;
+    let actual = bytes
+        .chunks_exact(width * 4)
+        .flat_map(|row| row[..width * 2].chunks_exact(2))
+        .map(|stored| {
+            f32::from_bits(u32::from(u16::from_le_bytes(stored.try_into().expect("two-byte chunk"))) << 16)
+        })
+        .collect::<Vec<_>>();
+    if actual != expected {
+        return Err(qualification_dynamic(
+            entry,
+            bindings,
+            "semantic fixture result mismatch",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn semantic_i32(
