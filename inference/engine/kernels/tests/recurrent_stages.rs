@@ -538,26 +538,63 @@ impl Case {
 
     /// The f64 host's trajectory, which every bound of this case derives from.
     fn trace(&self) -> &Trace {
-        self.trace.get_or_init(|| self.host_traced().1)
+        self.trace.get_or_init(|| self.host_traced(None).1)
     }
 
     /// `native`'s bounds on this case.
     fn bounds(&self, native: Native) -> std::rc::Rc<Bounds> {
+        let derive = || {
+            let trace = self.trace();
+            let decay_width = self.geometry.decay_width;
+            if trace.slots.iter().all(|slot| native.rounded(slot, decay_width) == 0) {
+                return trace.bounds(native);
+            }
+            let (outcome, rounded) = self.host_traced(Some(native));
+            trace.bounds_over(native, &rounded, &self.moved(&outcome, &rounded))
+        };
         self.bounds
             .borrow_mut()
             .entry(native)
-            .or_insert_with(|| std::rc::Rc::new(self.trace().bounds(native)))
+            .or_insert_with(|| std::rc::Rc::new(derive()))
             .clone()
+    }
+
+    fn moved(&self, outcome: &Outcome, trace: &Trace) -> Bounds {
+        let g = self.geometry;
+        let host = self.host();
+        let apart = |(a, b): (&f32, &f32)| {
+            let (a, b) = (f64::from(*a), f64::from(*b));
+            (a - b).abs() + Float::F32.unit() * (a.abs() + b.abs())
+        };
+        let mut moved = Bounds {
+            raw: trace.mixed.iter().zip(&self.trace().mixed).map(apart).collect(),
+            gated: Vec::new(),
+            delta: vec![None; g.banks],
+            tape: vec![None; g.banks],
+        };
+        for slot in &self.slots {
+            let state = slot.following * g.delta_bank()..(slot.following + 1) * g.delta_bank();
+            let rows = outcome.delta[state.clone()].chunks(g.width).zip(host.delta[state].chunks(g.width));
+            moved.delta[slot.following] = Some(
+                rows.map(|(a, b)| a.iter().zip(b).map(apart).map(|d| d * d).sum::<f64>().sqrt())
+                    .collect(),
+            );
+            let first = slot.following * g.tape_bank();
+            let tape = first..first + g.tape.min(slot.rows - slot.stop) * g.tape_row();
+            moved.tape[slot.following] =
+                Some(outcome.tape[tape.clone()].iter().zip(&host.tape[tape]).map(apart).collect());
+        }
+        moved
     }
 
     /// The f64 host model of the entry contract.
     fn host(&self) -> Outcome {
-        self.host_traced().0
+        self.host_traced(None).0
     }
 
     /// The f64 host model of the entry contract, with the trajectory its
     /// bounds are derived from ([`recurrent_bound::Trace`]).
-    fn host_traced(&self) -> (Outcome, Trace) {
+    fn host_traced(&self, native: Option<Native>) -> (Outcome, Trace) {
         let g = self.geometry;
         let (nk, nv, w, c) = (g.key_heads, g.value_heads, g.width, g.convolution);
         let dw = g.decay_width;
@@ -684,6 +721,11 @@ impl Case {
                         for column in 0..w {
                             prepared[head * w + column] *= inverse;
                         }
+                    }
+                }
+                if native.is_some_and(|native| local < native.rounded(&slots[slots.len() - 1], dw)) {
+                    for value in &mut prepared[..2 * nk * w] {
+                        *value = Float::F16.round(f64::from(*value as f32));
                     }
                 }
                 trace.prepared = prepared.iter().map(|v| *v as f32).collect();

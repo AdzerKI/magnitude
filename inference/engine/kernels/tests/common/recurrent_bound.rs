@@ -47,8 +47,9 @@
 //!   (2^-22 relative), and every f16 element in the subnormal range held to
 //!   2^-25 absolutely. Under one decay per head `q` and `k` are one f16 that
 //!   every product of the piece reads, `A` and `D` too: the piece then runs
-//!   the rule exactly on the rounded rows, and the rounding is an error of the
-//!   row's inputs, not of a product.
+//!   the rule exactly on the rounded rows. Its bound is taken around the
+//!   host's trajectory over those rows, and the host computes how far that
+//!   one lies from the exact rows' ([`Trace::bounds_over`]).
 //! - Vulkan's cooperative-matrix chunk: CUDA's, with `S` and `K` split and
 //!   `Tb` as one f16, `A` and `D` from the F32 rows.
 //!
@@ -133,6 +134,13 @@ impl Native {
             rows.min(slot.stop)
         } else {
             0
+        }
+    }
+
+    pub fn rounded(self, slot: &SlotTrace, decay_width: usize) -> usize {
+        match self.pieces() {
+            Some(form) if form.staging.rounds_rows && decay_width == 1 => self.chunked(slot),
+            _ => 0,
         }
     }
 
@@ -476,16 +484,25 @@ struct InputErrors {
 
 impl InputErrors {
     fn round_rows(&mut self, prepared: &[f32], width: usize) {
+        let norm = |row: &[f64]| row.iter().map(|value| value * value).sum::<f64>().sqrt();
         let (queries, keys) = prepared.split_at(self.dq.len());
-        for (values, errors, norms) in [
-            (queries, &mut self.dq, &mut self.dq_norm),
-            (keys, &mut self.dk, &mut self.dk_norm),
+        for (values, errors, norms, error_norms) in [
+            (queries, &mut self.dq, &mut self.q_norm, &mut self.dq_norm),
+            (keys, &mut self.dk, &mut self.k_norm, &mut self.dk_norm),
         ] {
+            let mut held = Vec::with_capacity(errors.len());
             for (error, value) in errors.iter_mut().zip(values) {
-                *error += Operands::F16.element(Staged::Single, f64::from(value.abs()) + *error);
+                let value = f64::from(*value);
+                let reach = *error + U * value.abs();
+                let host = Float::F16.round(value);
+                *error = (Float::F16.round(value + reach) - host)
+                    .abs()
+                    .max((Float::F16.round(value - reach) - host).abs());
+                held.push(host);
             }
-            for (norm, row) in norms.iter_mut().zip(errors.chunks(width)) {
-                *norm = row.iter().map(|error| error * error).sum::<f64>().sqrt();
+            for (head, (row, errors)) in held.chunks(width).zip(errors.chunks(width)).enumerate() {
+                norms[head] = norm(row);
+                error_norms[head] = norm(errors);
             }
         }
     }
@@ -604,19 +621,38 @@ impl Trace {
         (1.0 + f.exp(row.log_decay[index])) * log_error.exp() - 1.0
     }
 
+    fn input_errors(&self, native: Native) -> Vec<InputErrors> {
+        let f = Functions::of(native.backend());
+        self.rows.iter().map(|row| self.inputs(row, &f)).collect()
+    }
+
     /// Every output's bound for the entry's form.
     pub fn bounds(&self, native: Native) -> Bounds {
+        let bounds = self.recurrence(native, &self.input_errors(native));
+        Bounds {
+            gated: self.gate_bounds(native.backend(), &bounds.raw),
+            ..bounds
+        }
+    }
+
+    pub fn bounds_over(&self, native: Native, rounded: &Trace, moved: &Bounds) -> Bounds {
+        let mut inputs = self.input_errors(native);
+        for slot in &self.slots {
+            for at in slot.first..slot.first + native.rounded(slot, self.shape.decay_width) {
+                inputs[at].round_rows(&self.rows[at].prepared, self.shape.width);
+            }
+        }
+        let bounds = rounded.recurrence(native, &inputs).plus(moved);
+        Bounds {
+            gated: self.gate_bounds(native.backend(), &bounds.raw),
+            ..bounds
+        }
+    }
+
+    fn recurrence(&self, native: Native, inputs: &[InputErrors]) -> Bounds {
         let f = Functions::of(native.backend());
         let s = &self.shape;
         let (nv, w, dw) = (s.value_heads, s.width, s.decay_width);
-        let mut inputs: Vec<InputErrors> = self.rows.iter().map(|row| self.inputs(row, &f)).collect();
-        if native.pieces().is_some_and(|form| form.staging.rounds_rows) && dw == 1 {
-            for slot in &self.slots {
-                for at in slot.first..slot.first + native.chunked(slot) {
-                    inputs[at].round_rows(&self.rows[at].prepared, w);
-                }
-            }
-        }
         let mut raw = vec![0.0f64; self.mixed.len()];
         let mut delta = vec![None; s.banks];
         let mut tape = vec![None; s.banks];
@@ -655,7 +691,7 @@ impl Trace {
                 for i in 0..w {
                     let (published, residuals) = self.advance(
                         slot,
-                        &inputs,
+                        inputs,
                         pieces.as_deref(),
                         head,
                         i,
@@ -672,7 +708,7 @@ impl Trace {
             tape[slot.following] = Some(recorded_tape);
         }
         Bounds {
-            gated: self.gate_bounds(native.backend(), &raw),
+            gated: Vec::new(),
             raw,
             delta,
             tape,
