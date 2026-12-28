@@ -1401,21 +1401,34 @@ fn canonical_default_gaps_are_closed() {
     .expect("CUDA routed_down defaults resolve");
     assert_eq!(param_value(&cuda_down, "KSPLIT"), 1);
 
-    // 5c. CUDA dense: long-K under-tiled single projections (K >= 8192, GEMM_TILES * G < units)
-    //     default to SPLIT=2. GEMV KSPLIT targets 2 * units blocks by default, and for
+    // 5c. CUDA dense: long-K under-tiled single projections (K >= 4096, GEMM_TILES * G < units)
+    //     default to SPLIT=2, shorter ones to SPLIT=1. GEMV KSPLIT targets 2 * units blocks by default, and for
     //     non-paired (SERVED == 1) large-K projections raises the target by +2 * units at
     //     K / P >= KSPLIT * 2048 and another +2 * units at K / P >= KSPLIT * 4096:
     //     - single K=4096 (G=8, N=1024, 128 blocks at KSPLIT=2 < 4 * 48 = 192) promotes to KSPLIT=4;
     //     - single K=2048 (same grid, below K >= 4096) stays at KSPLIT=2 (128 >= 2 * 48 = 96);
     //     - paired K=4096 (dense_expand F=8192, SERVED=2, 128 blocks at KSPLIT=2) stays at KSPLIT=2.
-    let cuda_attn_out = magnitude_kernels::attention_output::Entry::contract_default_params(
-        BackendName::Cuda,
-        Some(&cuda_dev),
-        &[("A", bf16), ("OW", bf16)],
-        &[("M", 512), ("D", 5120), ("SN", 4), ("IN", 20), ("Q", 8), ("W", 1024), ("OS", 0), ("OB", 0), ("RHT", 0)],
-    )
-    .expect("CUDA attention_output defaults resolve");
-    assert_eq!(param_value(&cuda_attn_out, "SPLIT"), 2);
+    for (heads, width, output, split) in [(8, 1024, 5120, 2), (16, 256, 2048, 2), (16, 256, 6144, 1), (16, 128, 2048, 1)]
+    {
+        let cuda_attn_out = magnitude_kernels::attention_output::Entry::contract_default_params(
+            BackendName::Cuda,
+            Some(&cuda_dev),
+            &[("A", bf16), ("OW", bf16)],
+            &[
+                ("M", 512),
+                ("D", output),
+                ("SN", 4),
+                ("IN", 20),
+                ("Q", heads),
+                ("W", width),
+                ("OS", 0),
+                ("OB", 0),
+                ("RHT", 0),
+            ],
+        )
+        .expect("CUDA attention_output defaults resolve");
+        assert_eq!(param_value(&cuda_attn_out, "SPLIT"), split);
+    }
 
     let cuda_proj_g8 = magnitude_kernels::project_rows::Entry::contract_default_params(
         BackendName::Cuda,

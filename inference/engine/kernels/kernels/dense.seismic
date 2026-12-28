@@ -502,9 +502,9 @@ const SHARED_ROW_TRELLIS_BYTES = 8192
 # KSPLIT splits K in each GEMV launch, a setting of each, defaulting to 4; an entry whose rows
 # of the band all keep their one-row bits shares one KSPLIT between the two
 # launches by restating it entry-wide (dense_up, dense_output). SPLIT (single) is the GEMM's split over
-# K into shares up to 128 rows (grid z = 1 + min(1, 128 / M)), summed by
-# `finalize`; it defaults to 2 where an entry always split (attention_output,
-# dense_output, project_rows); dense_up, readout_head_rows, per_layer_gate and
+# K into shares up to 512 rows (grid z = 1 + (SPLIT - 1) * min(1, 512 / M)),
+# summed by `finalize`; it defaults to 2 from K = 4096 where one row tile's
+# column tiles leave units idle; dense_up, readout_head_rows, per_layer_gate and
 # stream_mix_up sum whole sums and restate their own default of 1. The
 # paired epilogue reads whole sums, so a pair does not split.
 # The decoder-type forms (fold, records, INT8_LOCAL) reach every entry
@@ -655,7 +655,7 @@ projection dense for cuda:
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and PLANES == 0 and each(W, form(W, INT8) == 1 and (axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))) reference 0 for paired | single,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and PARTED == 0 and PLANES == 0 and any(W, N > 0 and form(W, INT8) == 1 and (axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))) reference 0 for segmented,
         arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (ORDERED_ANY == 0 and G == 1 and DENSE16_ALL == 1 and device.fp4_mma == 1 and device.units > 64) reference 0,
-        arithmetic SPLIT in [2, 1, 4] default least where (ORDERED_ANY == 1 and SPLIT == 1) or (ORDERED_ANY == 0 and ((SPLIT == 1 and (PLANES == 1 or K < 512 or (GEMM_TILES * 4 * G >= device.units and (K < 8192 or GEMM_TILES * G >= device.units)))) or (SPLIT == 2 and (K < 2048 or GEMM_TILES * 4 * G * 2 >= device.units)) or SPLIT == 4)) for single,
+        arithmetic SPLIT in [2, 1, 4] default least where (ORDERED_ANY == 1 and SPLIT == 1) or (ORDERED_ANY == 0 and ((SPLIT == 1 and (PLANES == 1 or K < 512 or (GEMM_TILES * 4 * G >= device.units and (K < 4096 or GEMM_TILES * G >= device.units)))) or (SPLIT == 2 and (K < 2048 or GEMM_TILES * 4 * G * 2 >= device.units)) or SPLIT == 4)) for single,
         arithmetic GEMM_SPLIT in [1, 2, 4, 8] default least where (PARTED == 0 and GEMM_SPLIT == 1) or (PARTED == 1 and (GEMM_TILES * 2 * GEMM_SPLIT >= device.units or GEMM_SPLIT * 512 > K or GEMM_SPLIT == 8)) for segmented,
         TPW in [1, 2] default 1 for ordered,
         form STAGING in [0] default 0 for single | segmented, form STAGING in [0] default 0 for paired,
