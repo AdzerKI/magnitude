@@ -531,6 +531,20 @@ mod tests {
         module
     }
 
+    #[test]
+    fn two_checks_of_one_source_encode_the_same_bytes() {
+        let source = "fn split[N](x: &tensor[N] f32, a: &mut tensor[N] f32, b: &mut tensor[N] f32, c: &mut tensor[N] f32, d: &mut tensor[N] f32):\n    for i in 0..N:\n        if x[i] > 0.0:\n            a[i] = x[i]\n            b[i] = x[i]\n        else:\n            c[i] = x[i]\n            d[i] = x[i]\n";
+        let encoded = || {
+            let file = SourceFile {
+                path: "split.seismic".into(),
+                text: source.into(),
+            };
+            encode_checked_bundle(&check_source(SourceSet::new(vec![file])).unwrap())
+        };
+        let first = encoded();
+        assert!((0..8).all(|_| encoded() == first));
+    }
+
     /// Replaces the checksum trailer so only the payload decides the outcome.
     fn resealed(mut bytes: Vec<u8>) -> Vec<u8> {
         let payload = bytes.len() - 32;
