@@ -11,6 +11,8 @@
 
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
+static_assert(SEISMIC_TUNE_AGAIN >= 0);
+
 using Raw = projection::OrderedInput<ELEMENT_OF(SEISMIC_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 constexpr int SHARED_RECIPE =
     projection::OperandRecipe<packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;

@@ -8,6 +8,8 @@
 
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
+static_assert(SEISMIC_TUNE_AGAIN >= 0);
+
 using NormElem = ELEMENT_OF(SEISMIC_NORM);
 using RouterNormElem = ELEMENT_OF(SEISMIC_ROUTER_NORM);
 using RouterRaw = projection::OrderedRms<RouterNormElem, projection::AllRows>;

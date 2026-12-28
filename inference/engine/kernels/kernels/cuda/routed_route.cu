@@ -8,6 +8,8 @@
 
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
+static_assert(SEISMIC_TUNE_AGAIN >= 0);
+
 using Raw = projection::OrderedInput<ELEMENT_OF(SEISMIC_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 using LogitStore = projection::Store<element::F32>;
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1>,
