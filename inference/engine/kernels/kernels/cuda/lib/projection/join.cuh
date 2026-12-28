@@ -38,6 +38,22 @@ template <class A> struct ConditionalRound {
     __device__ __forceinline__ float operator()(float value) const { return unrounded ? value : A::round(value); }
 };
 
+template <int THREADS, class Epi>
+__device__ __forceinline__ void join_staged_rows(const Epi &epi, const float *staged, u32 pitch, u64 m0, u64 n0,
+                                                 u32 rows, u32 columns) {
+    const u32 column = (threadIdx.x & 31u) * 4u;
+    for (u32 row = threadIdx.x >> 5u; row < rows; row += THREADS >> 5u) {
+        const float *values = staged + row * pitch + column;
+        const u32 m = static_cast<u32>(m0 + row);
+        if (column + 4u <= columns) {
+            epi.quad(m, n0 + column, *reinterpret_cast<const float4 *>(values));
+        } else {
+            for (u32 j = 0u; column + j < columns; ++j)
+                epi(m, n0 + column + j, values[j], 0.0f);
+        }
+    }
+}
+
 // out[m, n] = residual[rows(m), n] + round(projection), `Round` defaulting to
 // `StaticRound<A>` (F32: unrounded).
 template <class A, class Rows, class Round = StaticRound<A>> struct Residual {
@@ -72,17 +88,25 @@ template <class A, class Rows, class Round = StaticRound<A>> struct Residual {
         const float y3 = round(values.w);
         const u64 source = rows(m) * residual_stride + n;
         const u64 target = m * stride + n;
-        if (((reinterpret_cast<u64>(residual + source) | reinterpret_cast<u64>(out.stored(target))) & 15u) == 0) {
-            const float4 base = *reinterpret_cast<const float4 *>(residual + source);
-            const float result[4] = {base.x + y0, base.y + y1, base.z + y2, base.w + y3};
-            out.put_span<4>(target, result);
-            return;
-        }
         const float *from = residual + source;
-        out.put(target, from[0] + y0);
-        out.put(target + 1, from[1] + y1);
-        out.put(target + 2, from[2] + y2);
-        out.put(target + 3, from[3] + y3);
+        const bool aligned = ((reinterpret_cast<u64>(from) | reinterpret_cast<u64>(out.stored(target))) & 15u) == 0;
+        const float4 base = aligned ? *reinterpret_cast<const float4 *>(from)
+                                    : make_float4(from[0], from[1], from[2], from[3]);
+        const float result[4] = {base.x + y0, base.y + y1, base.z + y2, base.w + y3};
+        if (aligned) {
+            out.put_span<4>(target, result);
+        } else {
+            out.put(target, result[0]);
+            out.put(target + 1, result[1]);
+            out.put(target + 2, result[2]);
+            out.put(target + 3, result[3]);
+        }
+    }
+    using CoalescedF32Stage = void;
+    template <int THREADS>
+    __device__ __forceinline__ void drain_f32_coalesced(const float *staged, u32 pitch, u64 m0, u64 n0, u32 pass_rows,
+                                                        u32 live_cols) const {
+        join_staged_rows<THREADS>(*this, staged, pitch, m0, n0, pass_rows, live_cols);
     }
 };
 
@@ -218,26 +242,32 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
         const bool aligned =
             ((reinterpret_cast<u64>(residual + source) | reinterpret_cast<u64>(out.stored(target))) & 15u) == 0 &&
             (STREAMS == 1 || (width & 3u) == 0);
+        float4 streams[STREAMS];
+        if (aligned) {
+#pragma unroll
+            for (u32 s = 0; s < STREAMS; ++s)
+                streams[s] = *reinterpret_cast<const float4 *>(residual + source + s * width);
+        } else {
+            const float *from = residual + source;
+#pragma unroll
+            for (u32 s = 0; s < STREAMS; ++s) {
+                const u64 offset = s * width;
+                streams[s] = make_float4(from[offset], from[offset + 1], from[offset + 2], from[offset + 3]);
+            }
+        }
         if constexpr (!COMBED) {
-            if (aligned) {
 #pragma unroll
-                for (u32 s = 0; s < STREAMS; ++s) {
-                    const u64 offset = s * width;
-                    const float4 base = *reinterpret_cast<const float4 *>(residual + source + offset);
-                    const float result[4] = {base.x + y0 * inj[s], base.y + y1 * inj[s], base.z + y2 * inj[s],
-                                             base.w + y3 * inj[s]};
+            for (u32 s = 0; s < STREAMS; ++s) {
+                const float result[4] = {streams[s].x + y0 * inj[s], streams[s].y + y1 * inj[s],
+                                         streams[s].z + y2 * inj[s], streams[s].w + y3 * inj[s]};
+                const u64 offset = s * width;
+                if (aligned) {
                     out.put_span<4>(target + offset, result);
-                }
-            } else {
-                const float *from = residual + source;
-                const element::Out<element::F32> to = out.offset(target);
-#pragma unroll
-                for (u32 s = 0; s < STREAMS; ++s) {
-                    const u64 offset = s * width;
-                    to.put(offset, from[offset] + y0 * inj[s]);
-                    to.put(offset + 1, from[offset + 1] + y1 * inj[s]);
-                    to.put(offset + 2, from[offset + 2] + y2 * inj[s]);
-                    to.put(offset + 3, from[offset + 3] + y3 * inj[s]);
+                } else {
+                    out.put(target + offset, result[0]);
+                    out.put(target + offset + 1, result[1]);
+                    out.put(target + offset + 2, result[2]);
+                    out.put(target + offset + 3, result[3]);
                 }
             }
         } else {
@@ -246,19 +276,6 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
 #pragma unroll
             for (u32 i = 0; i < STREAMS * STREAMS; ++i)
                 comb[i] = comb_ptr[i];
-            float4 streams[STREAMS];
-            if (aligned) {
-#pragma unroll
-                for (u32 s = 0; s < STREAMS; ++s)
-                    streams[s] = *reinterpret_cast<const float4 *>(residual + source + s * width);
-            } else {
-                const float *from = residual + source;
-#pragma unroll
-                for (u32 s = 0; s < STREAMS; ++s) {
-                    const u64 offset = s * width;
-                    streams[s] = make_float4(from[offset], from[offset + 1], from[offset + 2], from[offset + 3]);
-                }
-            }
 #pragma unroll
             for (u32 d = 0; d < STREAMS; ++d) {
                 float mixed0 = 0.0f;
@@ -286,6 +303,12 @@ template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRou
                 }
             }
         }
+    }
+    using CoalescedF32Stage = void;
+    template <int THREADS>
+    __device__ __forceinline__ void drain_f32_coalesced(const float *staged, u32 pitch, u64 m0, u64 n0, u32 pass_rows,
+                                                        u32 live_cols) const {
+        join_staged_rows<THREADS>(*this, staged, pitch, m0, n0, pass_rows, live_cols);
     }
 };
 
