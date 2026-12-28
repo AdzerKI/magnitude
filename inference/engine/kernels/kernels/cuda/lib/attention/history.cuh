@@ -654,16 +654,17 @@ template <class Tile> struct AffineTiles {
     static constexpr int VALUE_PAIRS_AT = VALUE_CODES_AT + Tile::KEYS * VALUE_PIECES * 16;
 
     // Copy the affine unit's history rows [0, rows) (`keys(r)` the history
-    // token of tile row r, or -1 for a zero row; key piece `piece`, and with
-    // the last piece the output window's values from column0) into code stage
-    // `codes` by `threads` threads of which this is `thread`: threads / KEYS
-    // consecutive threads per row, so each locates its row's slab once and a
-    // row's chunks are copied contiguously. A zero row, or one past `rows`, is
-    // zero codes and pairs (they decode to exact zeros).
+    // token of tile row r, or -1 for a zero row) into code stage `codes` by
+    // `threads` threads of which this is `thread`: threads / KEYS consecutive
+    // threads per row, so each locates its row's slab once and a row's chunks
+    // are copied contiguously. A row's chunks [first, last) are copied: the
+    // KEY_ROW_CHUNKS of key piece `piece`, then up to CODE_ROW_CHUNKS those of
+    // the output window's values from column0. A zero row, or one past `rows`,
+    // is zero codes and pairs (they decode to exact zeros).
     template <class Keys>
     __device__ static __forceinline__ void stage_codes(const AffineReads &history, u8 *codes, const Keys &keys,
-                                                       int rows, int kv, int piece, int column0, int thread,
-                                                       int threads) {
+                                                       int rows, int kv, int piece, int column0, int first,
+                                                       int last, int thread, int threads) {
         const int per_row = threads / Tile::KEYS;
         const int r = thread / per_row;
         const int raw = keys(min(r, Tile::KEYS - 1));
@@ -677,8 +678,7 @@ template <class Tile> struct AffineTiles {
         const u8 *key_pairs = reinterpret_cast<const u8 *>(v.key_pairs) + piece * Tile::PIECE / GROUP * 4;
         const u8 *value_codes = reinterpret_cast<const u8 *>(v.value_codes) + column0 / 2;
         const u8 *value_pairs = reinterpret_cast<const u8 *>(v.value_pairs) + column0 / GROUP * 4;
-        const int chunks = piece + 1 == Tile::PIECES ? CODE_ROW_CHUNKS : KEY_ROW_CHUNKS;
-        for (int c = thread % per_row; c < chunks; c += per_row) {
+        for (int c = first + thread % per_row; c < last; c += per_row) {
             u8 *to;
             const u8 *from;
             if (c < KEY_PIECES) {
@@ -701,11 +701,10 @@ template <class Tile> struct AffineTiles {
         }
     }
 
-    // Decode rows [0, rows) of code stage `codes` into the K operand tile
-    // and, with the last piece (`values`), the V operand tile, by `threads`
-    // threads of which this is `thread`.
-    __device__ static __forceinline__ void decode_codes(const u8 *codes, u8 *k_tile, u8 *v_tile, bool values,
-                                                        int rows, int thread, int threads) {
+    // Decode rows [0, rows) of code stage `codes` into the K operand tile, by
+    // `threads` threads of which this is `thread`.
+    __device__ static __forceinline__ void decode_keys(const u8 *codes, u8 *k_tile, int rows, int thread,
+                                                       int threads) {
         for (int index = thread; index < rows * KEY_PIECES; index += threads) {
             const int r = index / KEY_PIECES;
             const int p = index % KEY_PIECES;
@@ -714,7 +713,10 @@ template <class Tile> struct AffineTiles {
                 codes + KEY_PAIRS_AT + r * KEY_PAIR_CHUNKS * 16 + p * KEY_PIECE_CODES / GROUP * 4);
             put_key(k_tile, r, p, bits, pair);
         }
-        if (!values) return;
+    }
+
+    __device__ static __forceinline__ void decode_values(const u8 *codes, u8 *v_tile, int rows, int thread,
+                                                         int threads) {
         for (int index = thread; index < rows * VALUE_PIECES; index += threads) {
             const int r = index / VALUE_PIECES;
             const int p = index % VALUE_PIECES;

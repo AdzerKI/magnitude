@@ -65,8 +65,10 @@ constexpr int WARPS = SEISMIC_TUNE_WARPS;
 constexpr int COLUMNS = ATTENTION_COLUMNS;
 constexpr int MMA_THREADS = WARPS * COLUMNS * 32;
 // K/V operand stages in flight: the entry's ATTENTION_STAGES (2 for prefill;
-// decode, with few blocks per SM, tunes deeper pipelines; 1 only where the MMA
-// warps decode affine history from a code stage).
+// decode, with few blocks per SM, tunes deeper pipelines). 1, only where the
+// MMA warps decode affine history from a code stage, is a single tile that a
+// key tile's keys and then its values take in turn: the smallest block, so
+// more of them share an SM.
 constexpr int STAGES = ATTENTION_STAGES;
 static_assert(STAGES >= 1 && 1 + 2 * STAGES < 16, "stages fit the named barriers");
 // The entry's ATTENTION_Q_REGISTERS: the query fragments stay in registers
@@ -551,18 +553,17 @@ struct PrefillRows {
                                                 u8 *v_tile, int first, int limit, int r0, int kv,
                                                 int piece, int column0, int thread, int threads,
                                                 float *) const {
-        auto row = [&](int r) -> long long {
-            const int token = first + r;
-            return token < limit ? (static_cast<long long>(token) * KV + kv) * W : -1;
-        };
-        stage<false, PIECE_CHUNKS>(k_tile, keys, KEYS, [&](int r) -> long long {
-            const long long at = row(r);
-            return at >= 0 ? at + piece * PIECE : -1;
-        }, thread, threads, r0);
+        stage_batch<PIECE_CHUNKS>(k_tile, keys, first, limit, r0, kv, piece * PIECE, thread, threads);
         if (SHARED_KV || piece + 1 < PIECES) return;
-        stage<false, WINDOW_CHUNKS>(v_tile, values, KEYS, [&](int r) -> long long {
-            const long long at = row(r);
-            return at >= 0 ? at + column0 : -1;
+        stage_batch<WINDOW_CHUNKS>(v_tile, values, first, limit, r0, kv, column0, thread, threads);
+    }
+
+    template <int ROW_CHUNKS>
+    __device__ __forceinline__ void stage_batch(u8 *tile, const u8 *operands, int first, int limit, int r0,
+                                                int kv, int column, int thread, int threads) const {
+        stage<false, ROW_CHUNKS>(tile, operands, KEYS, [&](int r) -> long long {
+            const int token = first + r;
+            return token < limit ? (static_cast<long long>(token) * KV + kv) * W + column : -1;
         }, thread, threads, r0);
     }
 
@@ -1026,8 +1027,10 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     // read into registers before the first K/V tile arrives, so the stages
     // and the query tile share the region.
     constexpr int Q_BYTES = ROWS * W * 2;
-    constexpr int STAGE_BYTES = KEYS * (PIECE + (SHARED_KV ? 0 : WINDOW)) * 2;
-    static_assert(STAGES > 1 || INLINE, "one operand stage takes the MMA warps' own code stage");
+    constexpr bool ONE_TILE = SHARED_KV || STAGES == 1;
+    constexpr int STAGE_BYTES = KEYS * (PIECE + (ONE_TILE ? 0 : WINDOW)) * 2;
+    static_assert(STAGES > 1 || (INLINE && PIECES == 1 && !SHARED_KV && !Rows::POSITIONS),
+                  "one operand stage takes the MMA warps' own code stage, whole keys and prefill rows");
     // Inline decoding adds STAGES code stages after the operand stages.
     // Split scores decode inline from a single code stage: a unit's codes
     // are copied once the previous unit's are decoded, while its products run.
@@ -1042,7 +1045,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     u8 *q_tile = shared;
     u8 *kv_tiles = shared + (Q_REGISTERS ? 0 : Q_BYTES);
     auto k_tile = [&](int b) { return kv_tiles + b * STAGE_BYTES; };
-    auto v_tile = [&](int b) { return SHARED_KV ? k_tile(b) : kv_tiles + b * STAGE_BYTES + KEYS * PIECE * 2; };
+    auto v_tile = [&](int b) { return ONE_TILE ? k_tile(b) : kv_tiles + b * STAGE_BYTES + KEYS * PIECE * 2; };
 #ifdef ATTENTION_AFFINE_HISTORY
     auto code_tile = [&](int b) { return kv_tiles + STAGES * STAGE_BYTES + (b % CODE_STAGES) * Affine::CODE_STAGE_BYTES; };
 #endif
@@ -1988,10 +1991,10 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     const int span_step = column * SPAN % PIECE / 16;
     int parity = 0;
 
-    // The products of one staged unit: S = Q K^T over the key piece's
-    // columns; after the tile's last piece, the score exchange, the softmax
-    // and O += P V.
-    auto absorb_unit = [&](const Step &current, int piece, const u8 *k_base, const u8 *v_base) {
+    // The scores of one staged unit: S = Q K^T over the key piece's columns;
+    // after the tile's last piece, the score exchange and the softmax. Whether
+    // the unit's output products (`output_unit`) follow.
+    auto score_unit = [&](const Step &current, int piece, const u8 *k_base) -> bool {
         if constexpr (!Rows::POSITIONS) {
             if (listing && piece == 0) {
                 read = computes;
@@ -2024,7 +2027,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     read = mask != 0u;
                 }
             }
-            if (listing && !read) return;
+            if (listing && !read) return false;
         }
         if (piece == 0) {
 #pragma unroll
@@ -2056,7 +2059,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             }
         }
         }
-        if (piece + 1 < PIECES) return;
+        if (piece + 1 < PIECES) return false;
 
         if constexpr (SPLIT_SCORES) {
             // Publish this warp's span scores, meet the row block's other
@@ -2084,7 +2087,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             }
             parity = (parity + 1) % PARITIES;
         }
-        if (!computes) return;
+        if (!computes) return false;
 
         const bool picks = is_picks(current);
         bool full;
@@ -2196,8 +2199,11 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
             o[n][2] *= carry[1];
             o[n][3] *= carry[1];
         }
+        return true;
+    };
 
-        // O += P V over the window, P from the S registers.
+    // O += P V over the window, P from the S registers.
+    auto output_unit = [&](const u8 *v_base) {
 #pragma unroll
         for (int step = 0; step < KEYS / 16; ++step) {
             const u32 p[4] = {Ops::pair(s[2 * step][0], s[2 * step][1]),
@@ -2216,6 +2222,9 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                 Ops::mma(o[n + 1], p, b1);
             }
         }
+    };
+    auto absorb_unit = [&](const Step &current, int piece, const u8 *k_base, const u8 *v_base) {
+        if (score_unit(current, piece, k_base)) output_unit(v_base);
     };
 
     for (int column0 = 0; column0 < W; column0 += WINDOW) {
@@ -2245,7 +2254,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
         {
             // A history unit goes to its operand stage, or with inline
             // decoding as codes to its code stage.
-            auto issue_history = [&](const Step &step, int tile_piece, int buffer) {
+            auto issue = [&](const Step &step, int tile_piece, int buffer) {
                 const int held = history_rows(step);
                 if (held > 0) {
                     bool straddle = false;
@@ -2269,12 +2278,13 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     const bool scattered = Rows::POSITIONS ? straddle : listing;
 #ifdef ATTENTION_AFFINE_HISTORY
                     if constexpr (INLINE) {
+                        const int chunks = tile_piece + 1 == PIECES ? Affine::CODE_ROW_CHUNKS : Affine::KEY_ROW_CHUNKS;
                         if (scattered) {
                             Affine::stage_codes(history, code_tile(buffer), tokens_at(st), held, kv, tile_piece, column0,
-                                        threadIdx.x, MMA_THREADS);
+                                        0, chunks, threadIdx.x, MMA_THREADS);
                         } else {
                             Affine::stage_codes(history, code_tile(buffer), [f0, lim](int r) { return f0 + r < lim ? f0 + r : -1; },
-                                        held, kv, tile_piece, column0, threadIdx.x, MMA_THREADS);
+                                        held, kv, tile_piece, column0, 0, chunks, threadIdx.x, MMA_THREADS);
                         }
                     } else
 #endif
@@ -2289,23 +2299,64 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                         }
                     }
                 }
-            };
-            auto issue_operands = [&](const Step &step, int tile_piece, int buffer) {
-                const int held = history_rows(step);
                 if (is_picks(step)) {
                     stage_picked(step, buffer, tile_piece, column0);
                 } else if (held < KEYS) {
                     stage_fresh_at(step, held, buffer, tile_piece, column0, threadIdx.x, MMA_THREADS);
                 }
             };
-            auto issue = [&](const Step &step, int tile_piece, int buffer) {
-                issue_history(step, tile_piece, buffer);
-                if constexpr (STAGES > 1) issue_operands(step, tile_piece, buffer);
-            };
             Step fetch = first_step();
             int fetch_piece = 0;
 #ifdef ATTENTION_AFFINE_HISTORY
-            if constexpr (INLINE && CODE_STAGES == 1) {
+            if constexpr (INLINE && STAGES == 1) {
+                u8 *tile = k_tile(0);
+                auto issue_codes = [&](bool issued, bool values) {
+                    if (issued && history_rows(fetch) > 0) {
+                        const int first = fetch.first, limit = table[fetch.span * 4 + 1];
+                        const int listed = listing ? listed_key(fetch) : -1;
+                        auto keys = [&](int r) {
+                            if (listing) return tokens_at(listed)(r);
+                            return first + r < limit ? first + r : -1;
+                        };
+                        Affine::stage_codes(history, code_tile(0), keys, KEYS, kv, 0, column0,
+                                            values ? Affine::KEY_ROW_CHUNKS : 0,
+                                            values ? Affine::CODE_ROW_CHUNKS : Affine::KEY_ROW_CHUNKS, threadIdx.x,
+                                            MMA_THREADS);
+                    }
+                    seismic_cp_async_commit();
+                };
+                auto take_turn = [&](bool issued, bool values) {
+                    seismic_cp_async_wait<1>();
+                    __syncthreads();
+                    if (history_rows(current) > 0) {
+                        if (values) Affine::decode_values(code_tile(0), tile, KEYS, threadIdx.x, MMA_THREADS);
+                        else Affine::decode_keys(code_tile(0), tile, KEYS, threadIdx.x, MMA_THREADS);
+                    } else {
+                        const int limit = table[current.span * 4 + 1];
+                        if (values)
+                            rows.template stage_batch<WINDOW_CHUNKS>(tile, rows.values, current.first, limit, 0, kv,
+                                                                     column0, threadIdx.x, MMA_THREADS);
+                        else
+                            rows.template stage_batch<PIECE_CHUNKS>(tile, rows.keys, current.first, limit, 0, kv, 0,
+                                                                    threadIdx.x, MMA_THREADS);
+                        seismic_cp_async_commit();
+                        seismic_cp_async_wait<0>();
+                    }
+                    __syncthreads();
+                    issue_codes(issued, values);
+                };
+                issue_codes(units > 0, false);
+                issue_codes(units > 0, true);
+                for (int i = 0; i < units; ++i) {
+                    const bool more = i + 1 < units;
+                    if (more) advance(fetch, fetch_piece);
+                    take_turn(more, false);
+                    const bool outputs = score_unit(current, piece, tile);
+                    take_turn(more, true);
+                    if (outputs) output_unit(tile);
+                    advance(current, piece);
+                }
+            } else if constexpr (INLINE && CODE_STAGES == 1) {
                 // One code stage: unit i's codes land, are decoded into operand
                 // stage i % STAGES, and unit i + 1's copy is issued into the
                 // freed code stage before unit i's products. The block barrier
@@ -2321,15 +2372,8 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     __syncthreads();
                     const int held = history_rows(current);
                     if (held > 0) {
-                        Affine::decode_codes(code_tile(0), k_tile(i % STAGES), v_tile(i % STAGES),
-                                     piece + 1 == PIECES, held, threadIdx.x, MMA_THREADS);
-                    }
-                    if constexpr (STAGES == 1) {
-                        if (held < KEYS) {
-                            issue_operands(current, piece, 0);
-                            seismic_cp_async_commit();
-                            seismic_cp_async_wait<0>();
-                        }
+                        Affine::decode_keys(code_tile(0), k_tile(i % STAGES), held, threadIdx.x, MMA_THREADS);
+                        Affine::decode_values(code_tile(0), v_tile(i % STAGES), held, threadIdx.x, MMA_THREADS);
                     }
                     __syncthreads();
                     if (i + 1 < units) {
@@ -2399,8 +2443,11 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                         if constexpr (INLINE) {
                             const int held = history_rows(current);
                             if (held > 0) {
-                                Affine::decode_codes(code_tile(i % STAGES), k_tile(i % STAGES), v_tile(i % STAGES),
-                                             piece + 1 == PIECES, held, threadIdx.x, MMA_THREADS);
+                                Affine::decode_keys(code_tile(i % STAGES), k_tile(i % STAGES), held, threadIdx.x,
+                                                    MMA_THREADS);
+                                if (piece + 1 == PIECES)
+                                    Affine::decode_values(code_tile(i % STAGES), v_tile(i % STAGES), held,
+                                                          threadIdx.x, MMA_THREADS);
                                 __syncthreads();
                             }
                         }
