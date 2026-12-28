@@ -67,14 +67,14 @@ __global__ void per_layer_gate_gemv16(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_PER_LAYER_GATE_GEMM_SMALL
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT>
-__global__ void per_layer_gate_gemm_small(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(projection::gemm_threads<K64>()) __global__ void per_layer_gate_gemm_small(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_GEMM(projection::SmallGemm, PROJECTION_OPERANDS);
 }
 #endif
 
 #ifdef SEISMIC_FORMING_PER_LAYER_GATE_GEMM
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
-__launch_bounds__(256, BLOCKS) __global__ void per_layer_gate_gemm(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(projection::gemm_threads<K64>(), BLOCKS) __global__ void per_layer_gate_gemm(SEISMIC_KERNEL_PARAMS) {
     using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
     PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);
 }

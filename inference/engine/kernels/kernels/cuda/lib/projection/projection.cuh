@@ -6134,6 +6134,10 @@ __device__ __forceinline__ void bulk_read_fence() {
 #endif
 }
 
+template <unsigned GROUP64> __host__ __device__ constexpr int gemm_threads() {
+    return 256 + (S8Layout<GROUP64>::TILED ? 32 : 0);
+}
+
 template <class Schedule, class Rows, class WA, class WB, class Epi>
 __device__ __forceinline__ void gemm_segment_s8_tiles(u8 *shared, const Rows &source, u32 M, u64 K, u64 nblock,
                                                       u64 rows, const WA &wa, const WB &wb, const Epi &epi, u64 part,
@@ -6155,6 +6159,8 @@ __device__ __forceinline__ void gemm_segment_s8_tiles(u8 *shared, const Rows &so
                   "a weight tile's 8-bit codes are one run of bytes");
     static_assert(Rows::Layout::BAND % Shape::BM == 0, "a block's rows lie in one band");
     require_dynamic_shared(LAYOUT_BYTES);
+    if (blockDim.x <= Shape::THREADS)
+        __trap();
     const u32 lane = threadIdx.x % 32;
     const u32 warp = threadIdx.x / 32;
     const u32 wm = warp % Shape::WM;
@@ -6194,9 +6200,12 @@ __device__ __forceinline__ void gemm_segment_s8_tiles(u8 *shared, const Rows &so
                 cp_async_bulk(codes + STREAM_BYTES, wb.chunk_source(tile0 + i, kblock, 0), 16 * TILE, full + s);
         }
     };
-    if (threadIdx.x == 0)
-        for (u64 step = 0; step < STAGES && step < steps; ++step)
-            issue(step);
+    if (warp == Shape::WARPS) {
+        if (lane == 0)
+            for (u64 step = 0; step < steps; ++step)
+                issue(step);
+        return;
+    }
 
     int acc[2][NJ][MI][2][4] = {};
     for (u64 step = 0; step < steps; ++step) {
@@ -6228,8 +6237,6 @@ __device__ __forceinline__ void gemm_segment_s8_tiles(u8 *shared, const Rows &so
         __syncwarp();
         if (lane == 0)
             mbarrier_arrive(empty + s);
-        if (threadIdx.x == 0 && step + STAGES < steps)
-            issue(step + STAGES);
     }
 
     float values[2][NJ][MI][2][4] = {};

@@ -767,13 +767,13 @@ projection dense for cuda:
     launch gemm_small when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 64 and PLANES == 0:
         reads (INT8, K64, OPERAND)
         threadgroups (PARTED * DENSE16_SAME * ceil_div(sum(W, N), 128) + (1 - PARTED * DENSE16_SAME) * tiles(W, ceil_div(ceil_div(N, 16), 8)), 1, ZSPLIT * G)
-        threads_per_threadgroup (256, 1, 1)
+        threads_per_threadgroup (256 + K64 / 2 * device.fp4_mma * 32, 1, 1)
         shared_bytes (3 * (64 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048)
     launch gemm when ORDERED_ANY == 0 and M > 64 and PLANES == 0:
         params (ROTATE in [2, 1, 4] default least where (ROTATE == 1 and INT8 == 0 and SERVED == 1 and DENSE16_ALL == 1 and device.fp4_mma == 1 and device.units > 64 and device.shared_bytes_per_group >= 98304 and tiles(W, ceil_div(ceil_div(N, 16), 8)) >= 16) or ROTATE == 2, BLOCKS in [1, 2] default greatest where BLOCKS == 1 or (INT8 == 0 and SERVED == 1 and DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0) and BLOCKS2_LAYOUT <= HALF_SM_SHARED and (DENSE16_ALL == 0 or device.fp4_mma == 0 or device.shared_bytes_per_group < 98304 or device.units <= 64 or tiles(W, ceil_div(ceil_div(N, 16), 8)) < 16)))
         reads (INT8, K64, OPERAND)
         threadgroups (PARTED * DENSE16_SAME * ceil_div(sum(W, N), 128) + (1 - PARTED * DENSE16_SAME) * tiles(W, ceil_div(ceil_div(N, 16), 8)), ceil_div(M, 128 - 64 * (BLOCKS - 1) * (1 - INT8) * (2 - SERVED) * DENSE16_ALL), ZSPLIT * G)
-        threads_per_threadgroup (256, 1, 1)
+        threads_per_threadgroup (256 + K64 / 2 * device.fp4_mma * 32, 1, 1)
         shared_bytes ((2 - BLOCKS) * max(max((1 - INT8) * DENSE16_SINGLE_ANY * (1 - min(1, 98303 / device.shared_bytes_per_group)) * 98304, K64 / 2 * device.fp4_mma * 2 * (128 * 128 * (1 + SERVED) + 16)), 2 * (128 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048) + (BLOCKS - 1) * BLOCKS2_LAYOUT)
     launch finalize for single when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0:
         reads (SPLIT)

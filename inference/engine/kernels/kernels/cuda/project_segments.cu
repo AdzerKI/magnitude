@@ -87,14 +87,14 @@ __launch_bounds__(256, PROJECTION_SEGMENTED_GEMV16_BLOCKS(KSPLIT)) __global__ vo
 
 #ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_GEMM_SMALL
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned GEMM_SPLIT>
-__global__ void project_segments_gemm_small(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(projection::gemm_threads<K64>()) __global__ void project_segments_gemm_small(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_SEGMENTED_PLAIN_GEMM(projection::SmallGemm, PROJECTION_OPERANDS);
 }
 #endif
 
 #ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_GEMM
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned GEMM_SPLIT, unsigned ROTATE, unsigned BLOCKS>
-__launch_bounds__(256, BLOCKS) __global__ void project_segments_gemm(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(projection::gemm_threads<K64>(), BLOCKS) __global__ void project_segments_gemm(SEISMIC_KERNEL_PARAMS) {
     using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
     PROJECTION_SEGMENTED_PLAIN_GEMM(Shape, PROJECTION_OPERANDS);
 }

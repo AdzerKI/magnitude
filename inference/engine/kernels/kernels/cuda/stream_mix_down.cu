@@ -393,7 +393,7 @@ __global__ void stream_mix_down_gemv16(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_GEMM_SMALL
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned GEMM_SPLIT>
-__global__ void stream_mix_down_gemm_small(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(projection::gemm_threads<K64>()) __global__ void stream_mix_down_gemm_small(SEISMIC_KERNEL_PARAMS) {
     using Operands = typename projection::GemmOperands<OPERAND>::type;
     mix_gemm<projection::SmallGemm, Operands>(STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
 }
@@ -401,7 +401,7 @@ __global__ void stream_mix_down_gemm_small(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_GEMM
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned GEMM_SPLIT, unsigned ROTATE, unsigned BLOCKS>
-__launch_bounds__(256, BLOCKS) __global__ void stream_mix_down_gemm(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(projection::gemm_threads<K64>(), BLOCKS) __global__ void stream_mix_down_gemm(SEISMIC_KERNEL_PARAMS) {
     using Operands = typename projection::GemmOperands<OPERAND>::type;
     mix_gemm<projection::DenseModeShape<projection::LargeGemm<ROTATE, BLOCKS>, (INT8 == 0)>, Operands>(
         STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);

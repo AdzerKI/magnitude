@@ -601,6 +601,15 @@ template <class Segments, class Flags, int I = 0> __host__ __device__ constexpr 
                segments_has_non_int8<Segments, Flags, I + 1>();
 }
 
+template <class Segments, int I> __host__ __device__ constexpr bool segment_row_scaled() {
+    constexpr int A = first_weight<Segments, I>();
+    if constexpr (Segments::served(I) == 2)
+        return s8_weight_row<typename TypeAt<A, typename Segments::Weights>::type>() &&
+               s8_weight_row<typename TypeAt<A + 1, typename Segments::Weights>::type>();
+    else
+        return s8_weight_row<typename TypeAt<A, typename Segments::Weights>::type>();
+}
+
 // One segment's GEMM block, over its weight or served pair.
 template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, unsigned GROUP64 = 0u,
           int RHT_MODE = 0, int RHT_MASK = 0, class Segments>
@@ -614,6 +623,9 @@ __device__ __forceinline__ void gemm_segment_of(u8 *shared, const u8 *rows, u64 
     constexpr bool SEG_S8 = S8 && segment_int8<Segments, Flags, I>() && (!MIXED_RHT || SEG_ROT);
     constexpr bool SEG_ENTRIES = SEG_S8 && ENTRIES;
     constexpr unsigned SEG_GROUP64 = SEG_S8 ? GROUP64 : 0u;
+    if constexpr (S8Layout<GROUP64>::TILED && !(SEG_S8 && segment_row_scaled<Segments, I>()))
+        if (threadIdx.x >= Shape::THREADS)
+            return;
     const u8 *src = SEG_S8 ? s8_rows : ((MIXED_RHT && !SEG_ROT) ? unrotated : rows);
     const u64 stride = (SEG_S8 || (MIXED_RHT && !SEG_ROT)) ? K : row_stride;
     if constexpr (Segments::served(I) == 2)
@@ -687,8 +699,9 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
         columns[i] = gemm_columns(s.rows[i]);
     const int segment = locate_segment(column, columns);
     if constexpr (Segments::ZEROES) if (zero != 0 && segment < 2) {
-        zero_segment(s, segment, M, gemm_band<ActiveShape>() * (u32)ActiveShape::BM, (u32)ActiveShape::BM,
-                     column * 128, 128, threadIdx.x, ActiveShape::THREADS);
+        if (!S8Layout<GROUP64>::TILED || threadIdx.x < ActiveShape::THREADS)
+            zero_segment(s, segment, M, gemm_band<ActiveShape>() * (u32)ActiveShape::BM, (u32)ActiveShape::BM,
+                         column * 128, 128, threadIdx.x, ActiveShape::THREADS);
         return;
     }
     gemm_segmented_dispatch<0, ActiveShape, S8, ENTRIES, Operands, Flags, GROUP64, RHT_MODE, RHT_MASK>(
