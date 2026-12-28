@@ -97,6 +97,15 @@ extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PA
             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,      \
             SEISMIC_RESULT_0_STRIDE_1, M, segs, 0u, enable_publish);                                          \
         const unsigned ordered_tiles = static_cast<unsigned>(tiles_val);                                      \
+        if (SEISMIC_TUNE_AGAIN == 1 || (SEISMIC_TUNE_AGAIN == 5 && blockIdx.x < ordered_tiles) ||             \
+            (SEISMIC_TUNE_AGAIN == 6 && blockIdx.x >= ordered_tiles)) {                                       \
+            __syncthreads();                                                                                  \
+            projection::op::ordered_gemv_segmented<                                                           \
+                (MAXM) <= 8u, SEISMIC_DIM_H, SEISMIC_DIM_E + 1, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT, (MAXM)>( \
+                reinterpret_cast<projection::u8 *>(dynamic_shared), raw, unord_pro,                           \
+                SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,  \
+                SEISMIC_RESULT_0_STRIDE_1, M, segs, 0u, enable_publish);                                      \
+        }                                                                                                     \
         if (blockIdx.x >= ordered_tiles)                                                                      \
             return;                                                                                           \
         __shared__ unsigned last;                                                                             \
@@ -113,6 +122,14 @@ extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PA
             streaming_device_load(STREAMING_AT(bank.step, SEISMIC_CONST_STEP_ROWS * SEISMIC_STEP_STRIDE_0));  \
         const unsigned active_rows =                                                                          \
             (raw_rows > 0 && static_cast<unsigned>(raw_rows) < M) ? static_cast<unsigned>(raw_rows) : M;      \
+        if (SEISMIC_TUNE_AGAIN == 2) {                                                                        \
+            for (unsigned row = warp; row < M; row += warps) {                                                \
+                const float *row_logits = logits + static_cast<unsigned long long>(row) * LOGITS_STRIDE;      \
+                route::select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, sel, row,     \
+                                  lane, seismic_words_value);                                                 \
+            }                                                                                                 \
+            __syncthreads();                                                                                  \
+        }                                                                                                     \
         for (unsigned row = warp; row < M; row += warps) {                                                    \
             float *row_logits = logits + static_cast<unsigned long long>(row) * LOGITS_STRIDE;                \
             route::select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, sel, row, lane,   \
@@ -126,6 +143,10 @@ extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PA
         }                                                                                                     \
         __syncthreads();                                                                                      \
         routed_resolve(bank, false, words, seismic_words_value);                                              \
+        if (SEISMIC_TUNE_AGAIN == 3) {                                                                        \
+            __syncthreads();                                                                                  \
+            routed_resolve(bank, false, words, seismic_words_value);                                          \
+        }                                                                                                     \
         if (SEISMIC_DIM_SF > 0 && SEISMIC_PARAM_SITED != 0) {                                                 \
             __syncthreads();                                                                                  \
             if (SEISMIC_PARAM_SITED == 2 || bank.land_grid[0] == 0) {                                         \
@@ -170,6 +191,11 @@ extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PA
         ROUTED_KEYS_RECORD;                                                                                   \
         routed_write_keys_rows(keys_record, SEISMIC_KEYS_STRIDE_1, SEISMIC_KEYS_STRIDE_2, logits,             \
                                LOGITS_STRIDE, M, static_cast<unsigned>(SEISMIC_DIM_E));                       \
+        if (SEISMIC_TUNE_AGAIN == 4) {                                                                        \
+            __syncthreads();                                                                                  \
+            routed_write_keys_rows(keys_record, SEISMIC_KEYS_STRIDE_1, SEISMIC_KEYS_STRIDE_2, logits,         \
+                                   LOGITS_STRIDE, M, static_cast<unsigned>(SEISMIC_DIM_E));                   \
+        }                                                                                                     \
     }
 
 ROUTED_ROUTE_STREAMED_ORDERED_GEMV_LAUNCH(routed_route_streamed_ordered_gemv1, 1u)
