@@ -518,7 +518,7 @@ native readout_planes_rows for metal from "metal/readout_planes_rows.metal":
 native readout_top_rows for cuda from "cuda/readout_top_rows.cu":
     static (V, D, PT, NM, P)
     project dense single (planes (top, bit3, rest, scales) over (V, D)) rows rms
-    restate planes ROWS in [1, 2, 4] default 1
+    restate planes ROWS in [1, 2, 4] default 2
     scratch groups bytes (O * D / 8)
     scratch bounds bytes (4 * (VERIFY_ROWS + 1)) sync
 
