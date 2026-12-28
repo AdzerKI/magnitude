@@ -1725,6 +1725,27 @@ __device__ __forceinline__ void store_s8_group(u8 *q_row, u32 m, u32 M, u64 K, u
             make_uint4(words[4 * c], words[4 * c + 1], words[4 * c + 2], words[4 * c + 3]);
 }
 
+template <bool ENTRIES, unsigned GROUP64>
+__device__ __forceinline__ void quantize_s8_group(const float (&values)[32], float maximum, u32 m, u32 M, u64 K,
+                                                  u64 group, u8 *q_row, float2 *groups) {
+    const float d = packets::int8_scale_of(maximum);
+    int total = 0;
+    u32 words[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        u32 word = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int code = packets::int8_code_of(values[s8_real_offset<ENTRIES>(4 * w + b)], d);
+            total += code;
+            word |= ((u32)code & 0xFFu) << (8 * b);
+        }
+        words[w] = word;
+    }
+    store_s8_group<GROUP64>(q_row, m, M, K, group, words);
+    groups[(u64)m * (K / 32ull) + group] = make_float2(d, d * (float)total);
+}
+
 // Quantize one 256-column block already rotated into per-warp shared memory
 // `warp_vals[0..256)` (lanes 0..7 quantize one 32-value group each), `peak`
 // the row's under one scale a row (GROUP64 2, `rotated_row_peak`), else 0.
@@ -1743,22 +1764,7 @@ __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals,
         }
         if constexpr (GROUP64 == 1u)
             maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffu, maximum, 1));
-        const float d = packets::int8_scale_of(maximum);
-        int total = 0;
-        u32 words[8];
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            u32 word = 0;
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const int code = packets::int8_code_of(values[s8_real_offset<ENTRIES>(4 * w + b)], d);
-                total += code;
-                word |= ((u32)code & 0xFFu) << (8 * b);
-            }
-            words[w] = word;
-        }
-        store_s8_group<GROUP64>(q_row, m, M, K, group, words);
-        groups[(u64)m * (K / 32ull) + group] = make_float2(d, d * (float)total);
+        quantize_s8_group<ENTRIES, GROUP64>(values, maximum, m, M, K, group, q_row, groups);
     }
 }
 
@@ -1821,11 +1827,14 @@ __device__ __forceinline__ float rotated_row_peak(const Pro &pro, const float *f
 // virtual order, ENTRIES: `s8_real_offset`) and `groups` ([M, K / 32]
 // (d, d * sum q)).
 template <bool ENTRIES, unsigned GROUP64 = 0u, class Pro>
-__device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u32 M, u64 K, u8 *q, float2 *groups) {
+__device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u32 M, u64 K, u8 *q, float2 *groups,
+                                             const element::Out<element::F32> *published = nullptr, u64 step = 1) {
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
     pro.prepare_row(factors, m, scratch);
     __syncthreads();
+    if (published != nullptr && threadIdx.x < (u32)Pro::FACTORS)
+        published->put(threadIdx.x * step, factors[threadIdx.x]);
     u8 *const q_row = advance_row_bytes(q, S8Layout<GROUP64>{K, M}.row(m));
     constexpr int RHT_MODE = rht_mode_of<Pro>::value;
     if constexpr (RHT_MODE != 0) {
@@ -1884,23 +1893,68 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u32 M, u64 K
         }
         if constexpr (GROUP64 == 1u)
             maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
-        const float d = packets::int8_scale_of(maximum);
-        int total = 0;
-        u32 words[8];
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            u32 word = 0;
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const int code = packets::int8_code_of(values[s8_real_offset<ENTRIES>(4 * w + b)], d);
-                total += code;
-                word |= ((u32)code & 0xFFu) << (8 * b);
-            }
-            words[w] = word;
-        }
-        store_s8_group<GROUP64>(q_row, m, M, K, group, words);
-        groups[(u64)m * (K / 32) + group] = make_float2(d, d * (float)total);
+        quantize_s8_group<ENTRIES, GROUP64>(values, maximum, m, M, K, group, q_row, groups);
     }
+}
+
+__host__ __device__ constexpr bool stages_streams_in_one_read(u64 width, u64 streams, u64 threads) {
+    return width % 1024ull == 0ull && streams * width / 32ull <= threads;
+}
+
+template <bool ENTRIES, class NORM, class Rows, u32 STREAMS, u64 WIDTH>
+__device__ __forceinline__ void stage_streams_row_s8(const GroupRms<NORM, Rows, STREAMS, WIDTH> &pro, u32 m, u32 M,
+                                                     u8 *q, float2 *groups,
+                                                     const element::Out<element::F32> &published, u64 step) {
+    constexpr u64 K = STREAMS * WIDTH;
+    constexpr u32 STREAM_WARPS = (u32)(WIDTH / 1024ull);
+    __shared__ float squares[32];
+    const u32 warp = threadIdx.x >> 5u;
+    const u64 group = threadIdx.x;
+    const u64 base = group * 32ull;
+    const bool live = group < K / 32ull;
+    const float4 *const row = reinterpret_cast<const float4 *>(pro.x + pro.rows(m) * pro.stride + base);
+    float4 held[8];
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        held[i] = live ? row[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        total = seismic_fma_rn(held[i].x, held[i].x, total);
+        total = seismic_fma_rn(held[i].y, held[i].y, total);
+        total = seismic_fma_rn(held[i].z, held[i].z, total);
+        total = seismic_fma_rn(held[i].w, held[i].w, total);
+    }
+#pragma unroll
+    for (int distance = 16; distance > 0; distance >>= 1)
+        total = seismic_add_rn(total, __shfl_xor_sync(0xffffffffu, total, distance));
+    if ((threadIdx.x & 31u) == 0u)
+        squares[warp] = total;
+    __syncthreads();
+    const u32 stream = warp / STREAM_WARPS;
+    float values[32] = {};
+    float peak = 0.0f;
+    if (live) {
+        float sum = 0.0f;
+#pragma unroll
+        for (u32 w = 0; w < STREAM_WARPS; ++w)
+            sum = seismic_add_rn(sum, squares[stream * STREAM_WARPS + w]);
+        const float inverse = rsqrtf(sum / (float)WIDTH + pro.eps);
+        if (threadIdx.x % (STREAM_WARPS * 32u) == 0u)
+            published.put(stream * step, inverse);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v[4];
+            pro.value4_from_cached(inverse, held[i], base + i * 4, v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                values[4 * i + j] = v[j];
+                peak = packets::peak_with(peak, v[j]);
+            }
+        }
+    }
+    peak = block_peak(peak);
+    if (live)
+        quantize_s8_group<ENTRIES, 2u>(values, peak, m, M, K, group,
+                                       advance_row_bytes(q, S8Layout<2u>{K, M}.row(m)), groups);
 }
 
 // Single-warp quantization of one plain activation row (`Pro::FACTORS == 0`,

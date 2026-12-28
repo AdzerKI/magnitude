@@ -710,18 +710,18 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
 
 // One unpaired segment's split-K GEMM block into `partials` at `offset` among
 // the segments' `total_cols` columns.
-template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Segments>
+template <int I, class Shape, bool S8, bool ENTRIES, class Operands, unsigned GROUP64, class Segments>
 __device__ __forceinline__ void gemm_segment_split_of(u8 *shared, const u8 *rows, const void *groups, u32 M, u64 K,
                                                       u64 column, const Segments &s, float *partials, u64 total_cols,
                                                       u64 offset, u64 part, u64 parts) {
     static_assert(Segments::served(I) == 1, "split segmented GEMM segments are unpaired");
     constexpr int A = first_weight<Segments, I>();
-    gemm_run<Shape, S8, ENTRIES, Operands>(shared, rows, K, groups, M, K, column, s.rows[I], weight_of<A>(s),
-                                           NoWeight{}, PartialStore<1>{partials, M, total_cols, offset, part}, part,
-                                           parts);
+    gemm_run<Shape, S8, ENTRIES, Operands, GROUP64>(shared, rows, K, groups, M, K, column, s.rows[I], weight_of<A>(s),
+                                                    NoWeight{}, PartialStore<1>{partials, M, total_cols, offset, part},
+                                                    part, parts);
 }
 
-template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Segments>
+template <int I, class Shape, bool S8, bool ENTRIES, class Operands, unsigned GROUP64, class Segments>
 __device__ __forceinline__ void gemm_segmented_split_dispatch(u8 *shared, const u8 *rows, const void *groups, u32 M,
                                                               u64 K, u64 column, int segment, const Segments &s,
                                                               float *partials, u64 total_cols, const u64 *offsets,
@@ -729,11 +729,11 @@ __device__ __forceinline__ void gemm_segmented_split_dispatch(u8 *shared, const 
     if constexpr (I < Segments::COUNT) {
         if (segment == I) {
             if constexpr (!Segments::empty(I))
-                gemm_segment_split_of<I, Shape, S8, ENTRIES, Operands>(shared, rows, groups, M, K, column, s, partials,
-                                                                       total_cols, offsets[I], part, parts);
+                gemm_segment_split_of<I, Shape, S8, ENTRIES, Operands, GROUP64>(
+                    shared, rows, groups, M, K, column, s, partials, total_cols, offsets[I], part, parts);
             return;
         }
-        gemm_segmented_split_dispatch<I + 1, Shape, S8, ENTRIES, Operands>(
+        gemm_segmented_split_dispatch<I + 1, Shape, S8, ENTRIES, Operands, GROUP64>(
             shared, rows, groups, M, K, column, segment, s, partials, total_cols, offsets, part, parts);
     }
 }
@@ -741,13 +741,13 @@ __device__ __forceinline__ void gemm_segmented_split_dispatch(u8 *shared, const 
 // The segmented GEMM with optional split-K (`parts > 1`): when `parts == 1`,
 // publishes directly through the segments' epilogues (`gemm_segmented`); when
 // `parts > 1`, each K share writes its F32 partials for `finalize_segmented`.
-template <class Shape, bool S8, bool ENTRIES, class Operands, class Segments>
+template <class Shape, bool S8, bool ENTRIES, class Operands, unsigned GROUP64 = 0u, class Segments>
 __device__ __forceinline__ void gemm_segmented_split(u8 *shared, const u8 *rows, const void *groups, u32 M, u64 K,
                                                      const Segments &s, float *partials, u64 part, u64 parts,
                                                      unsigned zero) {
     using ActiveShape = SegmentedActiveShape<Shape, S8, Operands, Segments>;
     if (parts <= 1) {
-        gemm_segmented<ActiveShape, S8, ENTRIES, Operands>(shared, rows, groups, M, K, s, zero);
+        gemm_segmented<ActiveShape, S8, ENTRIES, Operands, AllInt8Flags, GROUP64>(shared, rows, groups, M, K, s, zero);
         return;
     }
     seismic_dependency_start();
@@ -762,7 +762,7 @@ __device__ __forceinline__ void gemm_segmented_split(u8 *shared, const u8 *rows,
         total_cols += s.rows[i];
     }
     const int segment = locate_segment(column, columns);
-    gemm_segmented_split_dispatch<0, ActiveShape, S8, ENTRIES, Operands>(
+    gemm_segmented_split_dispatch<0, ActiveShape, S8, ENTRIES, Operands, GROUP64>(
         shared, rows, groups, M, K, column, segment, s, partials, total_cols, offsets, part, parts);
 }
 

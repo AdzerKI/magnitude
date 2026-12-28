@@ -302,8 +302,9 @@ native stream_mix_down for metal from "metal/stream_mix_down.metal":
 # stream over tiles of down | inject (a one-row block forms the stream's row
 # itself, and the stream's first block publishes its inverse) into F32
 # partial sums, which the last block to arrive adds in stream order through
-# the epilogues. A stream is whole superblocks of 256 inputs. The int8 and
-# operand GEMMs and coefficient staging read no parts (the projection's rule).
+# the epilogues. A stream is whole superblocks of 256 inputs. The operand
+# GEMMs and coefficient staging read no parts, the int8 GEMMs only those of
+# weights under one scale a row, staged one block per row.
 native stream_mix_down for cuda from "cuda/stream_mix_down.cu":
     static (H, S, LR, C, DS, IS, RHT)
     where H % 256 == 0 and C <= 1
