@@ -136,6 +136,7 @@ pub(super) struct State {
     /// shortage, held by no entry and allocated still, so it is not free
     /// ([`Estimate::free`]).
     pub(super) taken: u64,
+    pub(super) state_high: u64,
     /// The shortest interval between two readings across which others'
     /// memory moved ([`Ledger::others_interval`]).
     pub(super) others_interval: Option<Duration>,
@@ -799,6 +800,19 @@ impl State {
             .unwrap_or(Value::NONE)
     }
 
+    pub(super) fn state_backing(&self) -> u64 {
+        self.pools
+            .iter()
+            .filter(|(key, _)| !key.is_records())
+            .filter_map(|(_, slot)| slot.pool.as_ref())
+            .map(|pool| self.held[&pool.entry].allocated)
+            .sum()
+    }
+
+    pub(super) fn request_backing(&self) -> u64 {
+        self.state_backing().saturating_sub(self.cache_of[CacheKind::Prefix.index()])
+    }
+
     /// Add `bytes` to the totals of `holding` (with `recurrent` of them in
     /// `PoolClass::RecurrentState` when spanning both state pools), or take
     /// them away.
@@ -946,6 +960,7 @@ impl State {
             if let Some(key) = self.entry_pool_key(id, entry.holding) {
                 self.repool(key);
             }
+            self.state_high = self.state_high.max(self.request_backing());
         }
     }
 

@@ -2208,6 +2208,67 @@ fn a_reservation_extends_from_the_slot_then_free_room_and_gives_back_what_it_dre
     assert_eq!(slot.bytes(), 2 * page, "dropped, the slot has back the two pages drawn of it");
 }
 
+#[test]
+fn growth_leaves_free_what_the_next_requests_rows_take_back() {
+    let (_scope, ledger, pools) = host();
+    let start = Instant::now();
+    let at = |ledger: &Ledger, seconds: u64, allocated: u64| {
+        ledger.read(ledger.sampled(start + Duration::from_secs(seconds)), device(16 * GB, 16 * GB - allocated))
+    };
+    at(&ledger, 0, 0);
+    let page = ledger.bytes(&Need::Request { sequence: RequestId(1), rows: page_rows() });
+    let slot = slot(&ledger, page);
+    let idle = ledger.estimate().grow_room();
+    let beside_a_block = idle + page - GB;
+
+    for sequence in 1..5 {
+        let request = request(&ledger, &slot, sequence, 1).expect("the slot's page");
+        ledger
+            .change(|_| pools.state.take(&pools.state.change(), GB, Pageable))
+            .expect("the state pool's block");
+        at(&ledger, 2 * sequence, GB);
+        assert_eq!(ledger.estimate().grow_room(), beside_a_block, "the block its page is in");
+        drop(request);
+        ledger.change(|_| pools.state.freed(&pools.state.change(), GB, Pageable));
+        at(&ledger, 2 * sequence + 1, 0);
+        assert_eq!(ledger.estimate().grow_room(), beside_a_block, "the block the next request allocates again");
+        assert_eq!(ledger.estimate().hold_room(), idle, "a slot already held stays");
+    }
+
+    for second in 10..200 {
+        at(&ledger, second, 0);
+    }
+    assert_eq!(ledger.estimate().grow_room(), idle, "calm gives the bank what no request takes back");
+}
+
+#[test]
+fn evicting_a_prefix_whose_block_the_next_request_takes_back_buys_the_bank_nothing() {
+    let (_scope, ledger, pools) = host();
+    let start = Instant::now();
+    let at = |ledger: &Ledger, seconds: u64, allocated: u64| {
+        ledger.read(ledger.sampled(start + Duration::from_secs(seconds)), device(16 * GB, 16 * GB - allocated))
+    };
+    at(&ledger, 0, 0);
+    let page = ledger.bytes(&Need::Request { sequence: RequestId(1), rows: page_rows() });
+    let slot = slot(&ledger, page);
+    let request = request(&ledger, &slot, 1, 1).expect("the slot's page");
+    ledger
+        .change(|_| pools.state.take(&pools.state.change(), GB, Pageable))
+        .expect("the state pool's block");
+    at(&ledger, 1, GB);
+    drop(request);
+    ledger.change(|_| pools.state.freed(&pools.state.change(), GB, Pageable));
+    let _prefix = ledger.cached(CacheKind::Prefix, GB).expect("the prefix fits");
+    at(&ledger, 2, GB);
+
+    let est = ledger.estimate();
+    assert_eq!(
+        est.bank_growth_room(GB, false, 0),
+        est.bank_growth_room(0, false, 0) + page,
+        "the block goes back to the next request, whose page the standing prefix left unbacked"
+    );
+}
+
 /// A growth's relief counts all a preempted request holds, since a
 /// request's state draws on the slot first; any other claim's counts only
 /// what it holds beside the slot, and a request that drew only the slot

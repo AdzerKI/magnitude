@@ -807,6 +807,8 @@ pub(super) struct Read {
     /// Instant `peak_wired_rise` was last raised or refreshed by a non-zero
     /// `wired_rise` or active shrink.
     peak_wired_rise_at: Instant,
+    peak_state: u64,
+    peak_state_at: Instant,
     /// The wired ceiling's grant: the limit less others' wired bytes and
     /// `Ceiling::execution_reserve()`; none where no ceiling bounds the store.
     pub(super) grant: Option<u64>,
@@ -876,6 +878,7 @@ pub struct Estimate {
     releasing: u64,
     /// Of it, what was shed to a shortage: held by no claim.
     shed: u64,
+    state_backing: u64,
     cache_of: [u64; CacheKind::ALL.len()],
     /// Of the spare cache, the records pool's free granules: the only spare
     /// the bank's slots grow into, each pool holding its own class
@@ -1313,6 +1316,14 @@ impl Estimate {
         self.read.peak_rise
     }
 
+    pub fn state_returning(&self, released_prefix: u64) -> u64 {
+        let state_beside_the_bank = self
+            .state_backing
+            .saturating_sub(self.releasable_spare)
+            .saturating_sub(released_prefix);
+        self.read.peak_state.saturating_sub(state_beside_the_bank)
+    }
+
     /// What the process holds past the budget less the guarantee: the
     /// guarantee's room its holdings spend, exact where free room
     /// ([`Self::free`]) reads none.
@@ -1513,21 +1524,43 @@ impl Estimate {
         released_committed: u64,
         reclaimed_cache: u64,
     ) -> u64 {
+        self.room_in_after_release(self.growth_budget(rise, wired_rise), 0, released_committed, reclaimed_cache)
+    }
+
+    fn growth_budget(&self, rise: u64, wired_rise: u64) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => {
                 let supply_budget = self.elastic_supply_budget().saturating_sub(rise);
                 let wired_budget = grant
                     .saturating_sub(self.read.unit)
                     .saturating_sub(wired_rise);
-                self.room_in_after_release(
-                    supply_budget.min(wired_budget),
-                    0,
-                    released_committed,
-                    reclaimed_cache,
-                )
+                supply_budget.min(wired_budget)
             }
-            _ => self.room_in_after_release(self.bank_budget(), rise, released_committed, reclaimed_cache),
+            _ => self.bank_budget().saturating_sub(rise),
         }
+    }
+
+    fn lasting_growth_room(
+        &self,
+        rise: u64,
+        wired_rise: u64,
+        released_committed: u64,
+        reclaimed_cache: u64,
+        reclaimed_prefix: u64,
+    ) -> u64 {
+        let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let resident = self
+            .physical_resident()
+            .saturating_sub(self.releasable_spare)
+            .saturating_sub(released_committed)
+            .saturating_sub(reclaimed_cache);
+        let physical = self
+            .growth_budget(rise, wired_rise)
+            .saturating_add(bank)
+            .saturating_sub(resident)
+            .saturating_sub(self.state_returning(reclaimed_prefix));
+        self.room_for_growth_after_release(rise, wired_rise, released_committed, reclaimed_cache)
+            .min(physical)
     }
 
     /// Apply the paging harm / step-window growth gate to `room`: when growth
@@ -1949,7 +1982,8 @@ impl Estimate {
         let incremental = self
             .read
             .max_block_left
-            .map_or(incremental, |max_block| incremental.min(max_block));
+            .map_or(incremental, |max_block| incremental.min(max_block))
+            .saturating_sub(self.state_returning(self.yielding_prefix));
         let room = bank.saturating_add(incremental);
         self.gate_growth(room)
     }
@@ -2303,8 +2337,13 @@ impl Estimate {
         prefill_reserve: u64,
     ) -> u64 {
         let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let reclaimed_prefix = match evicts_graph_slots {
+            true => reclaimed_cache.saturating_sub(self.cache_of(CacheKind::GraphSlots)),
+            false => reclaimed_cache,
+        };
         let total = if self.is_unwired_unified_host() {
             let mut counterfactual = self.clone();
+            counterfactual.yielding_prefix = reclaimed_prefix;
             let clamped_committed = released_committed.min(counterfactual.committed);
             let clamped_cache = reclaimed_cache
                 .saturating_add(self.releasable_spare)
@@ -2337,7 +2376,7 @@ impl Estimate {
             }
             let rise = self.read.rise.max(self.read.peak_rise);
             let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
-            self.room_for_growth_after_release(rise, wired_rise, released_committed, reclaimed_cache)
+            self.lasting_growth_room(rise, wired_rise, released_committed, reclaimed_cache, reclaimed_prefix)
         };
         total.saturating_sub(held)
     }
@@ -2445,11 +2484,12 @@ impl Estimate {
     /// (at least instantaneous `rise` / `wired_rise`) so transient
     /// `guarantee == 0` dips between recurring multi-slot OS UMA pulses do not
     /// grow slots that cannot survive the next pulse, while genuine exogenous
-    /// releases still regrow immediately.
+    /// releases still regrow immediately; and leaves free what the next
+    /// request takes back ([`Self::lasting_growth_room`]).
     pub fn grow_room(&self) -> u64 {
         let rise = self.read.rise.max(self.read.peak_rise);
         let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
-        self.gate_growth(self.room_for_growth(rise, wired_rise))
+        self.gate_growth(self.lasting_growth_room(rise, wired_rise, 0, self.yielding_cache(), self.yielding_prefix))
     }
 }
 
@@ -2475,6 +2515,7 @@ impl State {
             wired: self.wired,
             releasing: self.releasing,
             shed: self.releasing - self.taken,
+            state_backing: self.state_backing(),
             cache_of: self.cache_of,
             bank_spare: self.spare_of(super::state::PoolKey::Records(rank)),
             bank_value: self.bank_value(),
@@ -2847,6 +2888,17 @@ impl State {
             peak_half_life,
             decay_floor,
         );
+        let (peak_state, peak_state_at) = update_peak(
+            prev_read.map(|before| (before.peak_state, before.peak_state_at, before.at.at())),
+            self.state_high,
+            now,
+            settled,
+            active_shrink,
+            peak_hold,
+            peak_half_life,
+            decay_floor,
+        );
+        self.state_high = self.request_backing();
         let read = Read {
             at,
             capacity: reading.capacity(),
@@ -2872,6 +2924,8 @@ impl State {
             wired_rise,
             peak_wired_rise,
             peak_wired_rise_at,
+            peak_state,
+            peak_state_at,
             grant,
             live_gpu_budget: matches!(reading.grant(), Some(HostGrant::Budget { .. })),
             max_block_left: reading.max_block_left(),
