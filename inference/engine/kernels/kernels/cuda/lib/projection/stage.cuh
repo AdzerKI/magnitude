@@ -1464,21 +1464,14 @@ template <class Pro> __device__ __forceinline__ void form_term_row(const Pro &pr
         *reinterpret_cast<float *>(row + PackedTermRows::global(K)) = g;
 }
 
-template <u64 K, int THREADS, bool WARP, class Pro>
-__device__ __forceinline__ void form_term_row_in_place(const Pro &pro, u32 m, u8 *row) {
+template <u64 K, bool WARP, class Pro>
+__device__ __forceinline__ void form_term_row_in_place(const Pro &pro, u32 m, float g, u8 *row) {
     static_assert(Pro::FACTORS == 0, "term rows are formed of a factor-free prologue");
-    constexpr int LANES = WARP ? 32 : THREADS;
+    constexpr int LANES = WARP ? 32 : 256;
     constexpr int PASSES = (int)((K / 4 + LANES - 1) / LANES);
     const u32 lane = WARP ? threadIdx.x & 31u : threadIdx.x;
     const float factors[1] = {0.0f};
     const bool vec4 = pro_can_vec4(pro, m);
-    float g;
-    if constexpr (WARP) {
-        g = nvfp4_stage::row_global_warp(pro, m, K, lane);
-    } else {
-        __shared__ float scratch[32];
-        g = nvfp4_stage::row_global(pro, factors, m, K, scratch);
-    }
     u32 codes[PASSES][2], fields[PASSES][2];
 #pragma unroll
     for (int p = 0; p < PASSES; ++p) {

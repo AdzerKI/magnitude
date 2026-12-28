@@ -536,7 +536,21 @@ __device__ __noinline__ void finish_expand_nvfp4_quantize(u8 *dynamic_shared, u8
     constexpr u64 codes_bytes = F / 2ull;
     constexpr u64 scales_bytes = F / 16ull;
     constexpr u64 warp_buf_bytes = (codes_bytes + scales_bytes + 15ull) & ~15ull;
-    if constexpr (8ull * warp_buf_bytes <= 28672ull) {
+    if constexpr (DownOperands::FP4_TERMS == 2) {
+        constexpr bool WARP = F <= 2048ull;
+        const projection::Plain<Act, projection::AllRows> product{product_base, F, projection::AllRows{}};
+        for (u32 r = WARP ? threadIdx.x >> 5u : 0u; r < m_rows; r += WARP ? 8u : 1u) {
+            const u64 global_row = global_row_base + r;
+            const u32 amax_u = (threadIdx.x & 31u) == 0u ? __ldcg(row_amax + global_row) : 0u;
+            const float g =
+                packets::nvfp4::global_scale<false>(__uint_as_float(__shfl_sync(0xffffffffu, amax_u, 0)));
+            projection::form_term_row_in_place<F, WARP>(product, (u32)global_row, g,
+                                                        product_base + global_row * F * 2ull);
+            if ((WARP ? threadIdx.x & 31u : threadIdx.x) == 0u)
+                row_amax[global_row] = 0u;
+            __syncwarp();
+        }
+    } else if constexpr (8ull * warp_buf_bytes <= 28672ull) {
         const u32 warp = threadIdx.x >> 5u;
         const u32 lane = threadIdx.x & 31u;
         constexpr u64 passes = (nblocks + 7ull) / 8ull;

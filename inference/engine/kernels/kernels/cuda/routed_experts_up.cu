@@ -125,7 +125,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
         constexpr bool FUSED_S8 = S8 && (SEISMIC_STATIC_RHT == 0);                                         \
         using Operands = projection::GemmOperandsOf<OPERAND, packets::W0>;                                 \
         using DownOperands = projection::GemmOperandsOf<OPERAND, packets::W1>;                             \
-        constexpr bool FUSED_NVFP4_QUANTIZE = !S8 && (OPERAND == 0u) && DownOperands::FP4 && (SEISMIC_STATIC_RHT == 0); \
+        constexpr bool FUSED_NVFP4_QUANTIZE = !S8 && (OPERAND != 1u) && DownOperands::FP4 && (SEISMIC_STATIC_RHT == 0); \
         extern __shared__ uint4 dynamic_shared[];                                                          \
         const uint2 tile =                                                                                 \
             reinterpret_cast<const uint2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_TILES))[blockIdx.z];        \

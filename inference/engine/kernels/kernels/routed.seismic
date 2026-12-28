@@ -575,8 +575,8 @@ projection routed for cuda:
     let NVFP4_DOWN = min(1, sum(W, (1 - FIRST) * (min(1, operands(W)) - min(1, operands(W) / 3)))) for grouped
     let NVFP4_EXPAND_ACTIVE = device.fp4_mma * STACKED * (1 - INT8) * NVFP4_EXPAND for grouped
     let NVFP4_DOWN_ACTIVE = device.fp4_mma * STACKED * (1 - INT8) * NVFP4_DOWN for grouped
-    let NVFP4_DOWN_FUSED = NVFP4_DOWN_ACTIVE * (1 - min(1, OPERAND)) for grouped
     let FP4_TERMS = OPERAND / 2 * device.fp4_mma * STACKED * (1 - INT8) * (1 - min(1, sum(W, operands(W)))) for grouped
+    let NVFP4_DOWN_FUSED = NVFP4_DOWN_ACTIVE * (1 - min(1, OPERAND)) + FP4_TERMS for grouped
     let MXFP8_EXPAND = device.fp4_mma * STACKED * (1 - INT8) * min(1, sum(W, FIRST * min(1, operands(W) / 3)) / SERVED) for grouped
     let MXFP8_DOWN = device.fp4_mma * STACKED * (1 - INT8) * min(1, sum(W, (1 - FIRST) * min(1, operands(W) / 3))) for grouped
     let EXPAND_SHARED = MXFP8_EXPAND * ((EXPAND_STAGES + (SERVED - 1) * min(1, BM / 128)) * (BM * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * BM * 16) + NVFP4_EXPAND_ACTIVE * ((3 + min(1, BM / 128)) * (BM * 48 + EXPAND_CODES) + EXPAND_RECORDS) + FP4_TERMS * (3 * (BM * 80 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE - FP4_TERMS) * (EXPAND_STAGES * (BM * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
@@ -640,8 +640,8 @@ projection routed for cuda:
     scratch product_groups bytes (ceil_div(B, CD) * T * N / 4) when STACKED == 1 and INT8 == 1 for grouped
     scratch product_groups bytes (M * N / 4) when STACKED == 0 and INT8 == 1 for grouped
     scratch tiles bytes (ceil_div(B, CD) * (8 + 8 * min(1, DOWN_BM - BM))) when STACKED == 1 for grouped
-    scratch row_amax bytes (ceil_div(B, CD) * T * 4) sync when STACKED == 1 and INT8 == 0 and OPERAND == 0 and NVFP4_DOWN == 1 for grouped
-    scratch quantize_arrivals bytes (ceil_div(B, CD) * ceil_div(T, BM) * 4) sync when STACKED == 1 and INT8 == 0 and OPERAND == 0 and NVFP4_DOWN == 1 for grouped
+    scratch row_amax bytes (ceil_div(B, CD) * T * 4) sync when STACKED == 1 and INT8 == 0 and ((OPERAND == 0 and NVFP4_DOWN == 1) or OPERAND == 2) for grouped
+    scratch quantize_arrivals bytes (ceil_div(B, CD) * ceil_div(T, BM) * 4) sync when STACKED == 1 and INT8 == 0 and ((OPERAND == 0 and NVFP4_DOWN == 1) or OPERAND == 2) for grouped
     scratch stage_grid bytes (12) when STACKED == 1 for grouped
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
     scratch quantize_grid bytes (12) when STACKED == 1 for grouped
@@ -714,7 +714,7 @@ projection routed for cuda:
         reads (INT8, OPERAND, SPLIT)
         threadgroups (ceil_div(M * N, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch quantize for grouped when STACKED == 1 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
+    launch quantize for grouped when STACKED == 1 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         reads (INT8, K64, OPERAND)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
         grid (quantize_grid)
@@ -740,7 +740,7 @@ projection routed for cuda:
         grid (expand_grid)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (EXPAND_SHARED)
-    launch quantize1 for grouped when STACKED == 1 and CD >= 2 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
+    launch quantize1 for grouped when STACKED == 1 and CD >= 2 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         reads (INT8, K64, OPERAND)
         alike (quantize)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
@@ -764,7 +764,7 @@ projection routed for cuda:
         grid (expand_grid)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (EXPAND_SHARED)
-    launch quantize2 for grouped when STACKED == 1 and CD >= 3 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
+    launch quantize2 for grouped when STACKED == 1 and CD >= 3 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         reads (INT8, K64, OPERAND)
         alike (quantize)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
@@ -788,7 +788,7 @@ projection routed for cuda:
         grid (expand_grid)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (EXPAND_SHARED)
-    launch quantize3 for grouped when STACKED == 1 and CD >= 4 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
+    launch quantize3 for grouped when STACKED == 1 and CD >= 4 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         reads (INT8, K64, OPERAND)
         alike (quantize)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
@@ -1755,6 +1755,7 @@ native routed_experts for metal from "metal/routed_experts.metal":
 # tunable simdgroup-matrix tiles.)
 native routed_experts for cuda from "cuda/routed_experts.cu":
     static (H, F, GS, GR, US, UR, DS, DR, LB, CD, RHT)
+    where RHT == 0 or OPERAND != 2
     records (expert_gate, expert_up, expert_down, records_gate, records_up, records_down)
     project routed grouped (expert_gate, expert_up) down (expert_down)
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
@@ -2760,6 +2761,7 @@ native routed_experts_up for metal from "metal/routed_experts_up.metal":
 
 native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     static (H, F, US, UR, DS, DR, CD, RHT)
+    where RHT == 0 or OPERAND != 2
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1

@@ -6431,9 +6431,7 @@ template <class Operands, int RECIPE, class E, u64 K, int THREADS>
 __device__ __forceinline__ void form_operands_in_place(u8 *rows, u32 m) {
     using Raw = Plain<E, AllRows>;
     const projection::Operands<RECIPE, Raw> pro{Raw{rows, K, AllRows{}}};
-    if constexpr (Operands::FP4_TERMS == 2)
-        form_term_row_in_place<K, THREADS, false>(pro, m, rows + m * K * 2);
-    else if constexpr (Operands::FP4)
+    if constexpr (Operands::FP4)
         form_packed_row<(K / 16 + THREADS - 1) / THREADS>(pro, m, K, rows + m * K * 2);
     else if constexpr (Operands::MXFP8)
         form_packed_mxfp8_row<(K / 32 + THREADS - 1) / THREADS>(pro, m, K, rows + m * K * 2);
@@ -6447,9 +6445,7 @@ template <class Operands, int RECIPE, class E, u64 K>
 __device__ __forceinline__ void form_operands_in_place_warp(u8 *rows, u32 m) {
     using Raw = Plain<E, AllRows>;
     const projection::Operands<RECIPE, Raw> pro{Raw{rows, K, AllRows{}}};
-    if constexpr (Operands::FP4_TERMS == 2)
-        form_term_row_in_place<K, 32, true>(pro, m, rows + (u64)m * K * 2);
-    else if constexpr (Operands::FP4)
+    if constexpr (Operands::FP4)
         form_packed_row_warp<K / 16>(pro, m, K, rows + (u64)m * K * 2);
     else if constexpr (Operands::MXFP8)
         form_packed_mxfp8_row_warp<(K / 32 + 31) / 32>(pro, m, K, rows + (u64)m * K * 2);
