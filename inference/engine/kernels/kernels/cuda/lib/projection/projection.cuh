@@ -6146,6 +6146,19 @@ template <unsigned GROUP64> __host__ __device__ constexpr int gemm_threads() {
     return 256 + (S8Layout<GROUP64>::TILED ? 32 : 0);
 }
 
+template <class W> struct S8TileRowScale {
+    const W &weight;
+    u64 first;
+    u64 rows;
+    __device__ __forceinline__ float operator()(u32 row) const {
+        const u64 n = first + row;
+        float scale = 0.0f, bias;
+        if (n < rows)
+            weight.coefficient(n, 0, 0, scale, bias);
+        return scale;
+    }
+};
+
 template <class Schedule, class Rows, class WA, class WB, class Epi>
 __device__ __forceinline__ void gemm_segment_s8_tiles(u8 *shared, const Rows &source, u32 M, u64 K, u64 nblock,
                                                       u64 rows, const WA &wa, const WB &wb, const Epi &epi, u64 part,
@@ -6253,18 +6266,10 @@ __device__ __forceinline__ void gemm_segment_s8_tiles(u8 *shared, const Rows &so
             const u64 m = m0 + warp_row + row;
             return m < M ? source.groups_of(m)->x : 0.0f;
         };
-        const auto weight_scale = [&](const auto &w) {
-            return [&](u32 row) {
-                const u64 n = (tile0 + wn * NJ) * 16 + row;
-                float scale = 0.0f, bias;
-                if (n < rows)
-                    w.coefficient(n, 0, 0, scale, bias);
-                return scale;
-            };
-        };
-        gemm_scale_s8_rows<Shape>(values[0], acc[0], row_scale, weight_scale(wa));
+        const u64 first = (tile0 + wn * NJ) * 16;
+        gemm_scale_s8_rows<Shape>(values[0], acc[0], row_scale, S8TileRowScale<WA>{wa, first, rows});
         if constexpr (PAIR)
-            gemm_scale_s8_rows<Shape>(values[1], acc[1], row_scale, weight_scale(wb));
+            gemm_scale_s8_rows<Shape>(values[1], acc[1], row_scale, S8TileRowScale<WB>{wb, first, rows});
     }
     __syncthreads();
     gemm_publish_block<Shape, LAYOUT_BYTES, false>(shared, 1.0f, live_rows, values, m0, tile0, M, rows, epi);
