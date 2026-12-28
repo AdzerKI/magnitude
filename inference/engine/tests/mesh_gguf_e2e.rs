@@ -10126,6 +10126,7 @@ fn ergo_mxfp4_single_gpu_resident_and_streamed_e2e() {
             record_routes: false,
         },
         context_tokens: Some(512),
+        image_cells: None,
         service: ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(128),
             decode_tokens: 32,
