@@ -203,8 +203,9 @@ pub fn run(
         .expert_bank_lines()
         .filter(|_| streams)
         .and_then(|lines| lines.first().map(|lines| lines.record_bytes))
-        .map(|bytes| crate::machine::StorageMachine::measure(&artifacts.target, bytes));
-    let peak = (!streams && !time.untimed).then(|| crate::machine::PeakStream::search(&artifacts.target));
+        .map(|bytes| crate::machine::StorageMachine::of_volume(options.cache_dir.as_deref(), &artifacts.target, bytes));
+    let peak = (!streams && !time.untimed)
+        .then(|| crate::machine::PeakStream::of_volume(options.cache_dir.as_deref(), &artifacts.target));
     // A streamed bank's device ceilings, which its bars price moving its
     // experts by, before any step.
     let ceilings = match engine.domain.expert_bank_plan().filter(|_| streams) {
@@ -964,25 +965,27 @@ fn overlap(
     target: &std::path::Path,
     peak: crate::machine::PeakStream,
 ) -> Result<Value, String> {
-    let run = |engine: &mut Engine| -> Result<f64, String> {
+    let run = |engine: &mut Engine, reads: Option<crate::machine::PeakStream>| -> Result<(f64, Option<f64>), String> {
         let mut sequences = Vec::with_capacity(histories.len());
         for history in histories {
             let mut sequence = engine.open_sequence()?;
             engine.prefill(&mut sequence, &engine::tokens(&history.tokens), true)?;
             sequences.push(sequence);
         }
-        let seconds = decode_steps(engine, &mut sequences, count, make)?;
+        let stream = reads
+            .map(|peak| crate::machine::ReadStream::start(target, peak.bytes, peak.depth))
+            .transpose()?;
+        let seconds = decode_steps(engine, &mut sequences, count, make);
+        let streamed = stream.map(crate::machine::ReadStream::stop).transpose()?;
+        let seconds = seconds?;
         for sequence in sequences {
             engine.close(sequence)?;
         }
-        Ok(seconds)
+        Ok((seconds, streamed))
     };
-    let before = run(engine)?;
-    let stream = crate::machine::ReadStream::start(target, peak.bytes, peak.depth)?;
-    let under = run(engine);
-    let streamed = stream.stop()?;
-    let under = under?;
-    let after = run(engine)?;
+    let (before, _) = run(engine, None)?;
+    let (under, streamed) = run(engine, Some(peak))?;
+    let (after, _) = run(engine, None)?;
     let alone = (before + after) / 2.;
     Ok(json!({
         "eta": alone / under,

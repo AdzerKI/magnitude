@@ -7,7 +7,8 @@
 use magnitude_engine::worker::measure::InProcessJobs;
 use magnitude_executor::assessment::{MachineLine, MachineLineError, Operand, Peak, Rate};
 use magnitude_executor::KernelCache;
-use serde::Serialize;
+use seismic::measure::Stored;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -98,7 +99,7 @@ impl CpuMachine {
 /// it reads at most `β + S·t` bytes in any `t`
 /// seconds, at its peak `P` until its bucket `β` (the bytes beyond `S`) has
 /// drained, then at `S`, refilling at `S` less what it reads.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StorageMachine {
     /// The bytes each read reads: a record's, aligned up to [`ALIGN`].
     pub bytes: u64,
@@ -177,10 +178,56 @@ impl Window {
     }
 }
 
+const STORED_FIGURE_BYTES: u64 = 4096;
+
+fn of_volume<T: Stored + Clone>(
+    cache: Option<&Path>,
+    file: &Path,
+    figure: &str,
+    measure: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let volume = seismic::volume_identity(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    match cache.zip(volume.uuid) {
+        Some((cache, uuid)) => measured_once(cache, &format!("{figure}:{uuid}"), measure),
+        None => measure(),
+    }
+}
+
+fn measured_once<T: Stored + Clone>(
+    cache: &Path,
+    key: &str,
+    measure: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut figure = None;
+    KernelCache::machine_figures(cache)
+        .update(&key, STORED_FIGURE_BYTES, |held: Option<T>| {
+            let (found, measured) = match held {
+                Some(held) => (Ok(held), None),
+                None => {
+                    let measured = measure();
+                    (measured.clone(), measured.ok())
+                }
+            };
+            figure = Some(found);
+            measured.map(Some).ok_or(())
+        })
+        .map_err(|error| format!("the machine figures: {error}"))?
+        .unwrap_or_default();
+    figure.expect("invariant violated: an update that returned ran its change")
+}
+
+impl Stored for StorageMachine {
+    const SCHEMA: &'static str = "harness-storage-machine-v1";
+}
+
 impl StorageMachine {
-    /// Measure the device holding `file` at reads of `bytes`.
-    pub fn measure(file: &std::path::Path, bytes: u64) -> Result<Self, String> {
+    pub fn of_volume(cache: Option<&Path>, file: &Path, bytes: u64) -> Result<Self, String> {
         let bytes = bytes.div_ceil(ALIGN) * ALIGN;
+        of_volume(cache, file, &format!("volume-read-{bytes}"), || Self::measure(file, bytes))
+    }
+
+    /// Measure the device holding `file` at reads of `bytes`.
+    fn measure(file: &std::path::Path, bytes: u64) -> Result<Self, String> {
         let length = std::fs::metadata(file).map_err(|error| format!("{}: {error}", file.display()))?.len();
         let slots = length / ALIGN - bytes / ALIGN;
         if slots == 0 {
@@ -360,16 +407,24 @@ fn uncached(file: &std::path::Path) -> Result<std::fs::File, String> {
 /// size and queue depth of the highest rate, each searched by doubling from
 /// the least (one aligned block, one read in flight) until the rate stops
 /// rising, the depth within the probed depths ([`DEPTHS`]).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeakStream {
     pub bytes: u64,
     pub depth: usize,
     pub bytes_per_second: f64,
 }
 
+impl Stored for PeakStream {
+    const SCHEMA: &'static str = "harness-peak-stream-v1";
+}
+
 impl PeakStream {
+    pub fn of_volume(cache: Option<&Path>, file: &Path) -> Result<Self, String> {
+        of_volume(cache, file, "volume-peak", || Self::search(file))
+    }
+
     /// Search `file` for its device's peak stream.
-    pub fn search(file: &std::path::Path) -> Result<Self, String> {
+    fn search(file: &std::path::Path) -> Result<Self, String> {
         let length = std::fs::metadata(file).map_err(|error| format!("{}: {error}", file.display()))?.len();
         let rate = |bytes: u64, depth: usize| -> Result<Option<f64>, String> {
             let slots = (length / ALIGN).saturating_sub(bytes / ALIGN);
@@ -560,5 +615,17 @@ mod tests {
         assert!(near(device.clock, (DEPTHS.len() + BURST_WINDOWS) as f64 * SECONDS, 1e-9), "{} s", device.clock);
         assert!(near(lines.sustained_bytes_per_second, 10.15e9, 0.01), "{lines:?}");
         assert_eq!(lines.burst_bytes, 0., "{lines:?}");
+    }
+
+    #[test]
+    fn a_volumes_figure_is_measured_once_a_kernel_cache() {
+        let cache = std::env::temp_dir().join(format!("magnitude-harness-volume-figures-{}", std::process::id()));
+        let peak = PeakStream { bytes: RECORD, depth: 8, bytes_per_second: 9e9 };
+        let figure = |key, found: Result<PeakStream, &str>| measured_once(&cache, key, || found.map_err(str::to_owned));
+        assert_eq!(figure("a", Err("no read")), Err("no read".to_owned()));
+        assert_eq!(figure("a", Ok(peak)), Ok(peak));
+        assert_eq!(figure("a", Err("measured again")), Ok(peak));
+        assert_eq!(figure("b", Err("another volume")), Err("another volume".to_owned()));
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 }
