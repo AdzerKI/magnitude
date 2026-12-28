@@ -6318,7 +6318,7 @@ pub fn stored_weights(
             let scales = match grid(tensor) {
                 Some(name) => by_name.get(&name).and_then(|stored| {
                     let codes = ScaleCodes::of_stored(stored.encoding)?;
-                    let tile = ImportTransform::grid_tile(&tensor.shape, &stored.shape)?;
+                    let tile = ImportTransform::grid_tile(tensor.encoding, &tensor.shape, &stored.shape)?;
                     Some(GgufScales::Grid(crate::import_transforms::scale_grid(codes, tile)))
                 }),
                 None => Some(GgufScales::Own),
@@ -6941,12 +6941,13 @@ mod scale_grid_tests {
     /// The tiles' UE8M0 scales: the smallest, 2^0, 2^127, NaN, and between.
     const SCALES: [u8; 16] = [0, 1, 2, 64, 100, 120, 126, 127, 128, 134, 140, 200, 250, 253, 254, 255];
 
-    /// One F8_E4M3 weight of a test file: `<stem>.weight`, a `shape` tensor
-    /// of code `at` (as a byte) at element `at`, under its `<stem>.scale`
-    /// grid shaped `grid` of `codes`, stored as `scales`.
+    /// One gridded weight of a test file: `<stem>.weight`, a `shape` tensor
+    /// of `encoding`, code `at` (as a byte) at element `at`, under its
+    /// `<stem>.scale` grid shaped `grid` of `codes`, stored as `scales`.
     #[derive(Clone, Copy)]
     struct Gridded<'a> {
         stem: &'a str,
+        encoding: Encoding,
         shape: &'a [u64],
         grid: &'a [u64],
         codes: ScaleCodes,
@@ -6957,6 +6958,7 @@ mod scale_grid_tests {
     /// over [`SHAPE`].
     const UE8M0_WEIGHT: Gridded<'static> = Gridded {
         stem: "blk.0.attn_q_b",
+        encoding: Encoding::F8E4M3,
         shape: &SHAPE,
         grid: &[SHAPE[0] / 32, SHAPE[1] / 32],
         codes: ScaleCodes::Ue8m0,
@@ -6972,7 +6974,7 @@ mod scale_grid_tests {
             Vec::new(),
             weights.iter().flat_map(|weight| {
                 [
-                    (format!("{}.weight", weight.stem), weight.shape.to_vec(), Encoding::F8E4M3),
+                    (format!("{}.weight", weight.stem), weight.shape.to_vec(), weight.encoding),
                     (format!("{}.scale", weight.stem), weight.grid.to_vec(), weight.codes.stored()),
                 ]
             }),
@@ -7126,7 +7128,7 @@ mod scale_grid_tests {
         (descriptor, [weight, scale])
     }
 
-    /// A component's weights are read with their scales: an F8_E4M3 matrix
+    /// A component's weights are read with their scales: an F8_E4M3 or I8 matrix
     /// under its `.scale` grid, which is read only with it, of E8M0 scales
     /// stored as I8 and F32 ones as F32, over the tile the shapes give (a
     /// registered one or not), and under none when its grid is absent,
@@ -7156,6 +7158,9 @@ mod scale_grid_tests {
             tensor("blk.4.attn_q_b.scale", &[3, 8], Encoding::I8),
             tensor("blk.5.attn_q_b.weight", &SHAPE, Encoding::F8E4M3),
             tensor("blk.5.attn_q_b.scale", &[64, 4], Encoding::I8),
+            tensor("blk.6.attn_q_b.weight", &SHAPE, Encoding::I8),
+            tensor("blk.6.attn_q_b.scale", &[64, 1], Encoding::F32),
+            tensor("blk.7.attn_q_b.weight", &SHAPE, Encoding::I8),
         ];
         let read = stored_weights(&tensors)
             .map(|(tensor, scales)| (tensor.name.as_str(), scales))
@@ -7171,6 +7176,8 @@ mod scale_grid_tests {
                 ("blk.3.attn_q_b.weight", None),
                 ("blk.4.attn_q_b.weight", None),
                 ("blk.5.attn_q_b.weight", Some(grid(GridScale::E8m0, [1, 64]))),
+                ("blk.6.attn_q_b.weight", Some(grid(GridScale::F32, [1, Grid::ROW]))),
+                ("blk.7.attn_q_b.weight", None),
             ]
         );
     }
@@ -7285,9 +7292,17 @@ mod scale_grid_tests {
     fn one_file_imports_ue8m0_and_f32_grids_to_their_exact_values() {
         let scales = f32_bytes(&F32_SCALES);
         let f32_weights = [
-            Gridded { stem: "blk.1.ffn_down", shape: &[512, 512], grid: &[4, 4], codes: ScaleCodes::F32, scales: &scales },
+            Gridded {
+                stem: "blk.1.ffn_down",
+                encoding: Encoding::F8E4M3,
+                shape: &[512, 512],
+                grid: &[4, 4],
+                codes: ScaleCodes::F32,
+                scales: &scales,
+            },
             Gridded {
                 stem: "blk.1.ffn_down_exps",
+                encoding: Encoding::F8E4M3,
                 shape: &[4, 256, 256],
                 grid: &[4, 2, 2],
                 codes: ScaleCodes::F32,
@@ -7316,6 +7331,42 @@ mod scale_grid_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    #[test]
+    fn i8_weights_under_their_rows_scales_import_their_exact_values() {
+        let row_scales = F32_SCALES.repeat(4);
+        let scales = f32_bytes(&row_scales);
+        let i8_weight = |stem, shape, grid| Gridded {
+            stem,
+            encoding: Encoding::I8,
+            shape,
+            grid,
+            codes: ScaleCodes::F32,
+            scales: &scales,
+        };
+        let weights = [
+            i8_weight("blk.0.attn_q_b", &[64, 320], &[64, 1]),
+            i8_weight("blk.0.ffn_down_exps", &[4, 16, 256], &[4, 16, 1]),
+        ];
+        let path = gguf(&weights, "i8-rows");
+        let source = Element::named("gguf_i8_f32_row").unwrap();
+        for backend in BackendName::ALL {
+            let layout = backend.resident_layout();
+            for weight in &weights {
+                let (plan, values) = import(&path, layout, weight).unwrap();
+                assert_eq!((plan.source, plan.upload), (source, source));
+                assert_eq!(plan.resident, Element::stored("i8g64", layout).unwrap(), "{backend:?}");
+                assert!(resident_elements(layout).contains(&plan.resident), "{backend:?}");
+                assert_eq!(plan.source_bytes, weight.shape.iter().product::<u64>() + scales.len() as u64);
+                let columns = *weight.shape.last().unwrap() as usize;
+                let expected = (0..values.len())
+                    .map(|at| (f64::from(at as u8 as i8) * f64::from(row_scales[at / columns])) as f32)
+                    .collect::<Vec<_>>();
+                assert_bits(&format!("{} on {backend:?}", weight.stem), &values, &expected);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// A non-finite F32 scale, and a nonzero one below 2^-117 (where a
     /// backend's folded `(s · 2^-9) · q` stops being the one product),
     /// fail the import naming the scale; 2^-117 itself and zero import
@@ -7334,8 +7385,14 @@ mod scale_grid_tests {
             let mut scales = F32_SCALES;
             scales[5] = bad;
             let scales = f32_bytes(&scales);
-            let weight =
-                Gridded { stem: "blk.0.attn_q_b", shape: &[512, 512], grid: &[4, 4], codes: ScaleCodes::F32, scales: &scales };
+            let weight = Gridded {
+                stem: "blk.0.attn_q_b",
+                encoding: Encoding::F8E4M3,
+                shape: &[512, 512],
+                grid: &[4, 4],
+                codes: ScaleCodes::F32,
+                scales: &scales,
+            };
             let path = gguf(&[weight], "f32-refused");
             let error = import(&path, Layout::Rows8, &weight).unwrap_err();
             std::fs::remove_file(&path).unwrap();

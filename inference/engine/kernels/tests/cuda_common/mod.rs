@@ -410,9 +410,9 @@ pub const GEMV_MAPPINGS: [Mapping; 2] = [
         staging: 1,
     },
 ];
-/// GEMM mappings: both operand paths (32-wide and 64-wide INT8) and every
-/// loader rotation of the large band.
-pub const GEMM_MAPPINGS: [Mapping; 6] = [
+/// GEMM mappings: both operand paths (32-wide, 64-wide and row-wide INT8) and
+/// every loader rotation of the large band.
+pub const GEMM_MAPPINGS: [Mapping; 7] = [
     Mapping {
         ksplit: 4,
         int8: 0,
@@ -435,6 +435,15 @@ pub const GEMM_MAPPINGS: [Mapping; 6] = [
         ksplit: 4,
         int8: 1,
         k64: 1,
+        rotate: 2,
+        residency: 1,
+        split: 2,
+        staging: 1,
+    },
+    Mapping {
+        ksplit: 4,
+        int8: 1,
+        k64: 2,
         rotate: 2,
         residency: 1,
         split: 2,
@@ -522,7 +531,7 @@ pub fn admitted(entry: &str, mappings: &[Mapping], admits: impl Fn(Mapping) -> b
 }
 
 /// INT8 quantization of rows of `k` as the INT8 path forms them, per `group_size`
-/// (32 for `K64 = 0`, 64 for `K64 = 1`) values by the rule every backend shares
+/// (32 for `K64 = 0`, 64 for `K64 = 1`, `k` for `K64 = 2`) values by the rule every backend shares
 /// (`seismic_native_cpu::quant::quantize_group`). Returns the dequantized rows
 /// and each value's half quantization step (d / 2).
 pub fn quantize_with_group(x: &[f32], k: usize, group_size: usize) -> (Vec<f32>, Vec<f64>) {
@@ -530,7 +539,7 @@ pub fn quantize_with_group(x: &[f32], k: usize, group_size: usize) -> (Vec<f32>,
     let mut half_steps = vec![0.0; x.len()];
     let mut codes = vec![0i8; group_size];
     for group in (0..x.len()).step_by(group_size) {
-        debug_assert_eq!(group % k % group_size, 0);
+        assert_eq!(group % k % group_size, 0);
         let d = seismic_native_cpu::quant::quantize_group::<seismic_native_cpu::quant::F32Grid>(
             &x[group..group + group_size],
             &mut codes,
@@ -567,7 +576,7 @@ pub fn slack_bound(slack: &[f64], w: &[f64], m: usize, n: usize, k: usize) -> Ve
 /// each: the recipe's rows for weights with a non-`Rounded` operand recipe
 /// (`Nvfp4Rows`, `Nvfp4FourOverSixMae`, `Mxfp8Rows`), exact, which
 /// activation quantization never re-forms; half a quantization step on the
-/// INT8 path (32-wide for `K64 = 0`, 64-wide for `K64 = 1`), where a tie
+/// INT8 path (32-wide for `K64 = 0`, 64-wide for `K64 = 1`, a row for `K64 = 2`), where a tie
 /// resolved differently before quantization moves a value by up to one step;
 /// else the rows as they are, exact.
 pub fn operand_rows(
@@ -582,7 +591,12 @@ pub fn operand_rows(
     {
         (operands::recipe_rows(x, k, recipe), vec![0.0; x.len()])
     } else if mapping.quantizes() {
-        quantize_with_group(x, k, if mapping.k64 == 1 { 64 } else { int8_rule::GROUP })
+        let group = match mapping.k64 {
+            0 => int8_rule::GROUP,
+            1 => 64,
+            _ => k,
+        };
+        quantize_with_group(x, k, group)
     } else {
         (x.to_vec(), vec![0.0; x.len()])
     }

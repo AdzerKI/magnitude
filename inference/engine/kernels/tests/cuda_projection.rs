@@ -2353,37 +2353,56 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         strict_res.overall.params
     );
 
-    // 3. Mixed segmented gated_delta_project (QW=iq4xs, GW=q4k, AW=bf16, BW=bf16):
-    // K64=1 folds iq4xs while q4k consumes per-half (d_64, d_64 * sum_q_h) and
-    // bf16 consumes stage_row_s8_and_act<..., GROUP64=true>.
+    mixed_segmented_gated_delta_parity(&device, &charges, q3k, 1, &mut rng);
+}
+
+#[test]
+fn cuda_dense_k64_row_fold_i8g64_mixed_segmented_parity() {
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    mixed_segmented_gated_delta_parity(&device, &charges, Format::I8_ROW, 2, &mut Rng(6402));
+}
+
+/// Mixed segmented gated_delta_project (QW=`qkv`, GW=q4k, AW=bf16, BW=f32):
+/// `k64` folds `qkv` while q4k consumes per-half (d, d * sum_q_h) and bf16
+/// consumes stage_row_s8_and_act<..., GROUP64=k64>.
+fn mixed_segmented_gated_delta_parity(
+    device: &Device,
+    charges: &seismic::Charges,
+    qkv: Format,
+    k64: u64,
+    rng: &mut Rng,
+) {
+    let (h, rows) = (256usize, 70usize);
+    let absent = f32_tensor(device, &[0], &[]);
     let (nk, nv, w) = (2usize, 4usize, 32usize);
     let qkv_rows = (2 * nk + nv) * w;
     let z_rows = nv * w;
-    let qkv_w = weight(&device, q3k, qkv_rows, h, &mut rng);
-    let gate_w = weight(&device, Format::Q4K, z_rows, h, &mut rng);
+    let qkv_w = weight(device, qkv, qkv_rows, h, rng);
+    let gate_w = weight(device, Format::Q4K, z_rows, h, rng);
     let alpha_w = bf16_tensor(
-        &device,
+        device,
         &[nv as u64, h as u64],
         &(0..nv * h).map(|_| bf16_round(rng.uniform(-0.5, 0.5))).collect::<Vec<_>>(),
     );
     let beta_w = f32_tensor(
-        &device,
+        device,
         &[nv as u64, h as u64],
         &(0..nv * h).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>(),
     );
     let hidden = f32_tensor(
-        &device,
+        device,
         &[rows as u64, h as u64],
         &(0..rows * h).map(|_| rng.uniform(-1.5, 1.5)).collect::<Vec<_>>(),
     );
     let norm = f32_tensor(
-        &device,
+        device,
         &[h as u64],
         &(0..h).map(|_| rng.uniform(0.5, 1.5)).collect::<Vec<_>>(),
     );
     let entry = gated_delta_project::native_entry_with(gated_delta_project::Elements {
         NW: Element::f32(),
-        QW: q3k.resident(),
+        QW: qkv.resident(),
         GW: Format::Q4K.resident(),
         AW: Element::bf16(),
         BW: Element::f32(),
@@ -2391,7 +2410,7 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
     });
     let run_gd = |int8: u64, k64: u64| -> Vec<f32> {
         let spec = declared::declared(
-            &device,
+            device,
             &entry,
             |dim| match dim {
                 "H" => h as u64,
@@ -2408,11 +2427,11 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         .unwrap();
         assert_eq!(spec.param("INT8"), Some(int8), "expected INT8={int8}");
         assert_eq!(spec.param("K64"), Some(k64), "expected K64={k64}");
-        let no_rht = i32_tensor(&device, &[0, 0, 0], &[]);
-        let out = declared::prepared(&device, &entry, &spec)
+        let no_rht = i32_tensor(device, &[0, 0, 0], &[]);
+        let out = declared::prepared(device, &entry, &spec)
             .unwrap()
             .call(
-                &charges,
+                charges,
                 gated_delta_project::Args {
                     hidden: &hidden,
                     input_norm: &norm,
@@ -2433,12 +2452,13 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         read_bf16(&out)
     };
     let gd_ref = run_gd(0, 0);
-    let gd_k64 = run_gd(1, 1);
+    let gd_k64 = run_gd(1, k64);
     let total_cols = qkv_rows + z_rows + 2 * nv;
     assert_eq!(gd_ref.len(), rows * total_cols);
     assert_eq!(gd_k64.len(), rows * total_cols);
+    let folded = format!("qkv ({qkv:?} K64={k64})");
     let segments = [
-        ("qkv (q3k K64)", 0usize, qkv_rows, 0.02f64),
+        (folded.as_str(), 0usize, qkv_rows, 0.02f64),
         ("gate (q4k per-half)", qkv_rows, qkv_rows + z_rows, 0.02f64),
         ("alpha (bf16 dense S8)", qkv_rows + z_rows, qkv_rows + z_rows + nv, 0.02f64),
         ("beta (f32 non-S8)", qkv_rows + z_rows + nv, total_cols, 1e-4f64),

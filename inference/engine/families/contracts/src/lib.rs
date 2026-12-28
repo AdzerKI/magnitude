@@ -508,8 +508,9 @@ pub enum ImportTransform {
     /// Read the stored matrix, or stack of matrices, (of single-value
     /// blocks) under the stored grid `tensor` of block scales: one scale of
     /// `codes` per `tile` (`[rows, columns]`, [`Self::tiles`]) of each
-    /// matrix, the grid shaped `[rows / tile[0], columns / tile[1]]` (with
-    /// the stack's leading extent). The importer reads the two planar, as
+    /// matrix, the grid shaped `[rows / tile[0], columns / tile[1]]`, or of
+    /// one column under a tile of whole rows ([`Self::ROW`]) (with the
+    /// stack's leading extent). The importer reads the two planar, as
     /// the file stores them, each matrix's codes then its grid: the source
     /// of the grid's scale and tile (`seismic::GgufScales::Grid`), which a
     /// weight under an unregistered tile has none of.
@@ -586,26 +587,35 @@ impl ImportTransform {
 
     /// The stored grid of block scales (`ScaleBlocks`) a weight `weight` of
     /// `encoding` is read under: the companion scale
-    /// ([`Self::companion_scale`]) of an F8_E4M3 weight, whose blocks carry
-    /// no scale of their own; `None` for a weight read under its own blocks'
-    /// scales. The one rule the binder binds a grid by and weight planning
-    /// classifies a component's tensors by.
+    /// ([`Self::companion_scale`]) of an F8_E4M3 or I8 weight, whose blocks
+    /// carry no scale of their own; `None` for a weight read under its own
+    /// blocks' scales. The one rule the binder binds a grid by and weight
+    /// planning classifies a component's tensors by.
     pub fn scale_grid(
         weight: &str,
         encoding: magnitude_artifacts::gguf::Encoding,
     ) -> Option<String> {
         match encoding {
-            magnitude_artifacts::gguf::Encoding::F8E4M3 => Self::companion_scale(weight),
+            magnitude_artifacts::gguf::Encoding::F8E4M3
+            | magnitude_artifacts::gguf::Encoding::I8 => Self::companion_scale(weight),
             _ => None,
         }
     }
 
+    pub const ROW: u64 = 1 << 30;
+
     /// The tile a stored grid `grid` of block scales gives a `shape` matrix
-    /// or stack of matrices, when the grid tiles it ([`Self::tiles`]):
-    /// `[rows / g, columns / h]` for a `[g, h]` grid (`[matrices, g, h]` of a
-    /// `[matrices, rows, columns]` stack, the same tile for every matrix)
-    /// dividing it exactly.
-    pub fn grid_tile(shape: &[u64], grid: &[u64]) -> Option<[u64; 2]> {
+    /// or stack of matrices of `encoding`, when the grid tiles it
+    /// ([`Self::tiles`]): `[rows / g, columns / h]` for a `[g, h]` grid
+    /// (`[matrices, g, h]` of a `[matrices, rows, columns]` stack, the same
+    /// tile for every matrix) dividing it exactly, and `[rows / g,
+    /// Self::ROW]` for an I8 matrix's grid of one column, whose scales are
+    /// whole rows' at any width.
+    pub fn grid_tile(
+        encoding: magnitude_artifacts::gguf::Encoding,
+        shape: &[u64],
+        grid: &[u64],
+    ) -> Option<[u64; 2]> {
         let ([rows, columns], stack) = Self::matrices(shape)?;
         let ([grid_rows, grid_columns], grid_stack) = Self::matrices(grid).or_else(|| {
             // A `[1, grid_columns]` scale grid loses its leading unit axis
@@ -623,12 +633,15 @@ impl ImportTransform {
         {
             return None;
         }
-        let tile = [rows / grid_rows, columns / grid_columns];
+        let whole_rows = encoding == magnitude_artifacts::gguf::Encoding::I8 && grid_columns == 1;
+        let tile_columns = if whole_rows { Self::ROW } else { columns / grid_columns };
+        let tile = [rows / grid_rows, tile_columns];
         Self::tiles(shape, tile).then_some(tile)
     }
 
     /// Whether `tile` tiles every matrix of a `shape` matrix or stack of
-    /// matrices exactly, each extent a power of two dividing the matrix's.
+    /// matrices exactly, each extent a power of two dividing the matrix's,
+    /// or its columns whole rows ([`Self::ROW`]).
     ///
     /// A file stores no tile, only its grid, so the tile is inferred from
     /// the shapes, and this rule is what makes the inferred tile the true
@@ -647,7 +660,7 @@ impl ImportTransform {
         tile[0].is_power_of_two()
             && tile[1].is_power_of_two()
             && rows.is_multiple_of(tile[0])
-            && columns.is_multiple_of(tile[1])
+            && (columns.is_multiple_of(tile[1]) || (tile[1] == Self::ROW && columns < Self::ROW))
     }
 
     /// The `[rows, columns]` of a matrix (`[rows, columns]`) or of each
@@ -2901,24 +2914,35 @@ mod tests {
     /// rows, inferred 96) is refused rather than misread.
     #[test]
     fn a_scale_grid_tiles_only_by_exact_powers_of_two() {
-        assert_eq!(ImportTransform::grid_tile(&[64, 256], &[2, 8]), Some([32, 32]));
-        assert_eq!(ImportTransform::grid_tile(&[64, 256], &[64, 8]), Some([1, 32]));
-        assert_eq!(ImportTransform::grid_tile(&[64, 256], &[1, 2]), Some([64, 128]));
-        assert_eq!(ImportTransform::grid_tile(&[64, 256], &[2]), Some([64, 128]));
+        use magnitude_artifacts::gguf::Encoding;
+        let grid_tile = |shape: &[u64], grid: &[u64]| ImportTransform::grid_tile(Encoding::F8E4M3, shape, grid);
+        assert_eq!(grid_tile(&[64, 256], &[2, 8]), Some([32, 32]));
+        assert_eq!(grid_tile(&[64, 256], &[64, 8]), Some([1, 32]));
+        assert_eq!(grid_tile(&[64, 256], &[1, 2]), Some([64, 128]));
+        assert_eq!(grid_tile(&[64, 256], &[2]), Some([64, 128]));
+        assert_eq!(grid_tile(&[64, 256], &[64, 1]), Some([1, 256]));
         for (shape, grid) in [
             ([300, 4096], [10, 128]),
             ([192, 256], [2, 8]),
             ([8, 64], [3, 2]),
             ([64, 256], [0, 8]),
         ] {
-            assert_eq!(ImportTransform::grid_tile(&shape, &grid), None, "{shape:?} {grid:?}");
+            assert_eq!(grid_tile(&shape, &grid), None, "{shape:?} {grid:?}");
         }
-        assert_eq!(ImportTransform::grid_tile(&[64, 256, 1], &[2, 8]), None);
+        assert_eq!(grid_tile(&[64, 256, 1], &[2, 8]), None);
         // A stack's grid tiles every matrix alike, over the same matrices.
-        assert_eq!(ImportTransform::grid_tile(&[3, 64, 256], &[3, 2, 8]), Some([32, 32]));
-        assert_eq!(ImportTransform::grid_tile(&[3, 64, 256], &[2, 2, 8]), None);
-        assert_eq!(ImportTransform::grid_tile(&[3, 64, 256], &[2, 8]), None);
-        assert_eq!(ImportTransform::grid_tile(&[2, 3, 64, 256], &[2, 3, 2, 8]), None);
+        assert_eq!(grid_tile(&[3, 64, 256], &[3, 2, 8]), Some([32, 32]));
+        assert_eq!(grid_tile(&[3, 64, 256], &[2, 2, 8]), None);
+        assert_eq!(grid_tile(&[3, 64, 256], &[2, 8]), None);
+        assert_eq!(grid_tile(&[2, 3, 64, 256], &[2, 3, 2, 8]), None);
+        let row_tile = |shape: &[u64], grid: &[u64]| ImportTransform::grid_tile(Encoding::I8, shape, grid);
+        for columns in [256, 320, 4096] {
+            assert_eq!(row_tile(&[300, columns], &[300, 1]), Some([1, ImportTransform::ROW]));
+            assert_eq!(row_tile(&[3, 300, columns], &[3, 300, 1]), Some([1, ImportTransform::ROW]));
+        }
+        assert_eq!(row_tile(&[300, 256], &[299, 1]), None);
+        assert_eq!(row_tile(&[300, 256], &[300]), None);
+        assert_eq!(row_tile(&[64, 256], &[2, 8]), Some([32, 32]));
         let tiled = |tile| WeightDescriptor {
             name: "w".into(),
             shape: vec![64, 256],
@@ -2932,6 +2956,8 @@ mod tests {
         assert_eq!(tiled([32, 32]).transformed_shape(&[64, 256]).unwrap(), [64, 256]);
         assert!(tiled([16, 48]).transformed_shape(&[64, 256]).is_err());
         assert!(tiled([0, 32]).transformed_shape(&[64, 256]).is_err());
+        assert_eq!(tiled([1, ImportTransform::ROW]).transformed_shape(&[64, 320]).unwrap(), [64, 320]);
+        assert!(tiled([1, 2 * ImportTransform::ROW]).transformed_shape(&[64, 320]).is_err());
         assert_eq!(tiled([32, 32]).transformed_shape(&[3, 64, 256]).unwrap(), [3, 64, 256]);
         assert!(tiled([32, 32]).transformed_shape(&[2, 3, 64, 256]).is_err());
     }

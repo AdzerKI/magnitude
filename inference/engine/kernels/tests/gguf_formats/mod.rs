@@ -62,6 +62,11 @@ impl Format {
         scales: GgufScales::Grid(Grid { scale: GridScale::F32, tile: [128, 128] }),
         operands: OperandRecipe::Rounded,
     };
+    pub const I8_ROW: Format = Format {
+        encoding: Encoding::I8,
+        scales: GgufScales::Grid(Grid { scale: GridScale::F32, tile: [1, Grid::ROW] }),
+        operands: OperandRecipe::Rounded,
+    };
 
     /// The element of `encoding`, with its own scales, products take
     /// rounded activations into.

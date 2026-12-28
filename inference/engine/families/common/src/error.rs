@@ -168,8 +168,8 @@ pub enum CompanionForm {
     /// One F16 value per output row (`[rows]` for a matrix, `[stack, rows]`
     /// for a stack of `stack` matrices).
     PerRow { stack: Option<u64>, rows: u64 },
-    /// An F8_E4M3 `[rows, columns]` matrix's (each matrix's of a stack of
-    /// `stack`) grid of block scales: `[rows / r, columns / c]` (after the
+    /// An F8_E4M3 or I8 `[rows, columns]` matrix's (each matrix's of a stack
+    /// of `stack`) grid of block scales: `[rows / r, columns / c]` (after the
     /// stack's extent) for the power-of-two tiles `[r, c]` it divides the
     /// matrix into (`ImportTransform::grid_tile`), stored as the type of
     /// any grid codes (`ScaleCodes::stored`).

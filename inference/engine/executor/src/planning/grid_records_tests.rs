@@ -4,8 +4,8 @@
 //! bank's resident form byte for byte as the resident import converts the
 //! whole stack. At GLM-5.3-Flash's routed shape (gate and up
 //! `[2048, 4096]`, down `[4096, 2048]`) under each admitted tile grid: F32
-//! scales over 128×128 (GLM's own, fp8g128 resident) and UE8M0 ones over
-//! 32×32 and 1×32 (mxfp8g32).
+//! scales over 128×128 (GLM's own, fp8g128 resident), UE8M0 ones over
+//! 32×32 and 1×32 (mxfp8g32), and F32 ones of I8 codes' whole rows (i8g64).
 
 use super::bank::{HostTier, RecordTensor, RoutedTensor, routed_experts};
 use super::fixtures::{LIMITS, RoutedShape, fixture_manifest, routed_fixture_definition};
@@ -21,14 +21,15 @@ use seismic::{BackendName, Element};
 /// The routed shape: GLM-5.3-Flash's widths, two experts a layer.
 const SHAPE: RoutedShape = RoutedShape { layers: 1, experts: 2, selected: 1, hidden: 4096, intermediate: 2048 };
 
-/// A grid's codes and tile (one scale per tile of values), the
-/// representation its stacks reside in, and an expert's read bytes at GLM's
-/// shape (3 × 8,388,608 codes, then the grid slices): the three admitted
+/// The stacks' encoding, their grid's codes and tile (one scale per tile of
+/// values), the representation they reside in, and an expert's read bytes at
+/// GLM's shape (3 × 8,388,608 codes, then the grid slices): the four admitted
 /// grids, GLM's own F32 grid over 128×128 first.
-const GRIDS: [(ScaleCodes, [u64; 2], &str, u64); 3] = [
-    (ScaleCodes::F32, [128, 128], "fp8g128", 25_171_968),
-    (ScaleCodes::Ue8m0, [32, 32], "mxfp8g32", 25_190_400),
-    (ScaleCodes::Ue8m0, [1, 32], "mxfp8g32", 25_952_256),
+const GRIDS: [(Encoding, ScaleCodes, [u64; 2], &str, u64); 4] = [
+    (Encoding::F8E4M3, ScaleCodes::F32, [128, 128], "fp8g128", 25_171_968),
+    (Encoding::F8E4M3, ScaleCodes::Ue8m0, [32, 32], "mxfp8g32", 25_190_400),
+    (Encoding::F8E4M3, ScaleCodes::Ue8m0, [1, 32], "mxfp8g32", 25_952_256),
+    (Encoding::I8, ScaleCodes::F32, [1, ImportTransform::ROW], "i8g64", 25_198_592),
 ];
 
 /// The fixture's one routed layer's stacks, in fill order (gate, up,
@@ -52,7 +53,7 @@ fn stacks(definition: &mut ModelDefinition) -> [&mut WeightDescriptor; 3] {
 
 /// The grid of a `[experts, rows, columns]` stack.
 fn grid_shape(shape: &[u64], tile: [u64; 2]) -> Vec<u64> {
-    vec![shape[0], shape[1] / tile[0], shape[2] / tile[1]]
+    vec![shape[0], shape[1] / tile[0], shape[2].div_ceil(tile[1])]
 }
 
 /// `count` pseudo-random bytes of `seed`.
@@ -82,9 +83,9 @@ fn scales(codes: ScaleCodes, count: u64, seed: u32) -> Vec<u8> {
 }
 
 /// The fixture under `codes`: its definition, whose stacks are stored
-/// as `<stem>.weight` F8_E4M3 codes under their grid `<stem>.scale`, and
+/// as `<stem>.weight` codes of `stacked` under their grid `<stem>.scale`, and
 /// the GGUF holding those stacks and grids (the files the bank reads).
-fn fixture(codes: ScaleCodes, tile: [u64; 2]) -> (ModelDefinition, std::path::PathBuf) {
+fn fixture(stacked: Encoding, codes: ScaleCodes, tile: [u64; 2]) -> (ModelDefinition, std::path::PathBuf) {
     let mut definition = routed_fixture_definition(SHAPE);
     let mut stored = Vec::new();
     for stack in stacks(&mut definition) {
@@ -96,18 +97,19 @@ fn fixture(codes: ScaleCodes, tile: [u64; 2]) -> (ModelDefinition, std::path::Pa
             codes,
             activations: magnitude_family_contracts::ScaledActivations::Rounded,
         }];
-        stored.push((stack.name.clone(), stack.shape.clone(), Encoding::F8E4M3));
+        stored.push((stack.name.clone(), stack.shape.clone(), stacked));
         stored.push((scale, grid_shape(&stack.shape, tile), codes.stored()));
     }
     let header = StoredHeader::new(3, Vec::new(), stored.clone()).unwrap();
     let mut file = header.encode().unwrap();
     let data = file.len();
-    for (seed, (tensor, (_, shape, encoding))) in (0u32..).zip(header.tensors.iter().zip(&stored)) {
+    for (seed, (tensor, (name, shape, _))) in (0u32..).zip(header.tensors.iter().zip(&stored)) {
         let count = shape.iter().product::<u64>();
         file.resize(data + tensor.offset as usize, 0);
-        file.extend_from_slice(&match encoding {
-            Encoding::F8E4M3 => bytes(count, seed),
-            _ => scales(codes, count, seed),
+        file.extend_from_slice(&if name.ends_with(".weight") {
+            bytes(count, seed)
+        } else {
+            scales(codes, count, seed)
         });
     }
     let path = std::env::temp_dir().join(format!("magnitude-grid-records-{codes:?}-{}.gguf", std::process::id()));
@@ -150,7 +152,7 @@ fn read(artifact: &GgufArtifact, name: &str, offset: u64, bytes: u64) -> Vec<u8>
 }
 
 /// On every backend's resident layout, unified or beside a linked host
-/// tier, a stack of FP8 experts under a grid of tile scales, F32
+/// tier, a stack of FP8 or I8 experts under a grid of tile scales, F32
 /// or UE8M0, streams:
 /// - its records are admitted, each tensor's `[N, K]` in the grid's
 ///   resident representation;
@@ -165,9 +167,9 @@ fn read(artifact: &GgufArtifact, name: &str, offset: u64, bytes: u64) -> Vec<u8>
 ///   import of the whole stack: the record an all-hit step reads is the
 ///   resident one.
 #[test]
-fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
-    for (codes_of_grid, tile, representation, read_bytes) in GRIDS {
-        let (definition, path) = fixture(codes_of_grid, tile);
+fn experts_under_tile_grids_stream_records_of_their_stored_parts() {
+    for (stacked, codes_of_grid, tile, representation, read_bytes) in GRIDS {
+        let (definition, path) = fixture(stacked, codes_of_grid, tile);
         let artifact = GgufArtifact::open(&path).unwrap();
         let manifest = manifest(&definition, &artifact);
         let selection = crate::ComponentSelection { head: false, vision: false };
@@ -178,9 +180,12 @@ fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
         };
         let codes = |kind| matrix(kind)[0] * matrix(kind)[1];
         let scale_bytes = codes_of_grid.stored().block_bytes();
-        let grid = |kind| codes(kind) / (tile[0] * tile[1]) * scale_bytes;
+        let grid = |kind| {
+            let [rows, columns] = matrix(kind);
+            grid_shape(&[1, rows, columns], tile).iter().product::<u64>() * scale_bytes
+        };
         for (backend, host) in [(BackendName::Metal, HostTier::Unified(super::Parking::of(BackendName::Metal))), (BackendName::Cuda, HostTier::Linked)] {
-            let case = format!("{codes_of_grid:?} {tile:?} on {backend:?}");
+            let case = format!("{stacked:?} {codes_of_grid:?} {tile:?} on {backend:?}");
             let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
             let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, crate::PlannedMethod::Plain, LIMITS)
                 .unwrap();

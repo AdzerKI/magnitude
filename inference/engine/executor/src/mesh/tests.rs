@@ -50,6 +50,9 @@ fn sliced_gguf_all_key_formats_fp8_grid_multirows_and_progressive_guard() {
     };
     assert_eq!(k_align_for(Encoding::F8E4M3, Some(fp8_grid_128)), 128);
     assert_eq!(n_align_for(Some(fp8_grid_128)), 128);
+    let row_grid = Grid { tile: [1, Grid::ROW], scale: GridScale::F32 };
+    assert_eq!(k_align_for(Encoding::I8, Some(row_grid)), 64);
+    assert_eq!(n_align_for(Some(row_grid)), 32);
 
     // Slice raw blocks for Q4_0, Q4_K, Q8_0, IQ2_XXS, NVFP4 along both Rows and Cols.
     for encoding in [
@@ -5279,6 +5282,39 @@ fn slice_planar_3d_mxfp8_and_fp8_grid_all_slice_kinds() {
             let sliced_shape = slice.sliced_shape(&shape).unwrap();
             let expected = build_planar(&exp_codes, &exp_grid, sliced_shape[0] as usize);
             assert_eq!(got, expected, "FP8-Grid per-matrix planar mismatch for {slice:?}");
+        }
+    }
+
+    {
+        let (e, n, k) = (2u64, 64u64, 192u64);
+        let shape = [e, n, k];
+        let grid = Grid { scale: GridScale::F32, tile: [1, Grid::ROW] };
+        let codes: Vec<u8> = (0..(e * n * k)).map(|i| (i * 7 % 251) as u8).collect();
+        let scales: Vec<u8> = (0..(e * n)).flat_map(|i| (1.0f32 + i as f32).to_le_bytes()).collect();
+        let full_planar = build_planar(&codes, &scales, e as usize);
+        let row = |matrix: u64, row: u64| {
+            let at = ((matrix * n + row) * 4) as usize;
+            &scales[at..at + 4]
+        };
+        let every: Vec<u64> = (0..n).collect();
+        let slices = [
+            (AxisSlice::Full, 0..e, every.clone()),
+            (AxisSlice::Leading { start: 1, len: 1 }, 1..e, every.clone()),
+            (AxisSlice::Rows { start: 32, len: 32 }, 0..e, (32..64).collect()),
+            (AxisSlice::Cols { start: 64, len: 128 }, 0..e, every),
+            (AxisSlice::MultiRows(vec![(0, 16), (32, 16)]), 0..e, (0..16).chain(32..48).collect()),
+        ];
+        for (slice, matrices, rows) in &slices {
+            validate_slice(WeightKind::DenseGate, Encoding::I8, Some(grid), &shape, slice).unwrap();
+            let got = slice_planar_upload_bytes(&full_planar, &shape, Encoding::I8, grid, slice)
+                .unwrap_or_else(|err| panic!("I8 slice_planar({slice:?}) failed: {err}"));
+            let exp_codes = slice_raw_bytes(&codes, &shape, Encoding::I8, slice).unwrap();
+            let exp_grid: Vec<u8> = matrices
+                .clone()
+                .flat_map(|matrix| rows.iter().flat_map(move |&at| row(matrix, at).to_vec()))
+                .collect();
+            let expected = build_planar(&exp_codes, &exp_grid, matrices.clone().count());
+            assert_eq!(got, expected, "I8 per-matrix planar mismatch for {slice:?}");
         }
     }
 

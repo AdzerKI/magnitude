@@ -176,7 +176,7 @@ pub fn n_align_for(grid: Option<Grid>) -> u64 {
 }
 
 /// Minimum zero-requantization K-axis alignment in elements for `encoding` and
-/// optional FP8 `grid`, accounting for CUDA `Layout::Mma16` `group_multiple * group`.
+/// optional block-scale `grid`, accounting for CUDA `Layout::Mma16` `group_multiple * group`.
 pub fn k_align_for(encoding: Encoding, grid: Option<Grid>) -> u64 {
     let base = match encoding {
         Encoding::F32 | Encoding::F16 | Encoding::BF16 => 32,
@@ -193,6 +193,7 @@ pub fn k_align_for(encoding: Encoding, grid: Option<Grid>) -> u64 {
             Some(g) if g.tile[1] >= 128 => 128,
             _ => 64,
         },
+        Encoding::I8 if grid.is_some() => 64,
         Encoding::Q2K
         | Encoding::Q3K
         | Encoding::Q4K
@@ -221,7 +222,7 @@ pub fn k_align_for(encoding: Encoding, grid: Option<Grid>) -> u64 {
         | Encoding::Elastic8Legacy => 256,
         Encoding::I8 | Encoding::I16 | Encoding::I32 | Encoding::I64 | Encoding::F64 => 32,
     };
-    let tile_k = grid.map_or(1, |g| g.tile[1].max(1));
+    let tile_k = grid.map_or(1, |g| Grid::column_step(g.tile[1]).max(1));
     lcm(base, tile_k)
 }
 
@@ -513,8 +514,9 @@ pub fn slice_raw_bytes(
     }
 }
 
-/// Lockstep-slice a companion FP8 block-scale grid (`StoredGrid`) matching
-/// `slice` on a tensor of `full_shape`.
+/// Lockstep-slice a companion block-scale grid (`StoredGrid`) matching
+/// `slice` on a tensor of `full_shape`: a column slice of a grid of whole
+/// rows' scales (`Grid::ROW`) keeps each row's.
 pub fn slice_grid_bytes(
     full_grid_bytes: &[u8],
     full_shape: &[u64],
@@ -533,18 +535,19 @@ pub fn slice_grid_bytes(
     }
     let tile_n = grid.tile[0];
     let tile_k = grid.tile[1];
+    let step_k = Grid::column_step(tile_k);
     let n_axis = full_shape.len() - 2;
     let k_axis = full_shape.len() - 1;
     let batches: u64 = full_shape[..n_axis].iter().copied().product::<u64>().max(1);
     let n = full_shape[n_axis];
     let k = full_shape[k_axis];
-    if !n.is_multiple_of(tile_n) || !k.is_multiple_of(tile_k) {
+    if !n.is_multiple_of(tile_n) || !k.is_multiple_of(step_k) {
         return Err(format!(
             "shape {full_shape:?} not aligned to scale grid tile [{tile_n}, {tile_k}]"
         ));
     }
     let grid_n = n / tile_n;
-    let grid_k = k / tile_k;
+    let grid_k = k.div_ceil(tile_k);
     let scale_bytes = grid.scale.bytes();
     let grid_row_bytes = usize::try_from(grid_k * scale_bytes)
         .map_err(|_| "grid row bytes overflow usize")?;
@@ -590,14 +593,14 @@ pub fn slice_grid_bytes(
             if end > k {
                 return Err(format!("column grid slice [{start}..{end}) exceeds K={k}"));
             }
-            if !start.is_multiple_of(tile_k) || !len.is_multiple_of(tile_k) {
+            if !start.is_multiple_of(step_k) || !len.is_multiple_of(step_k) {
                 return Err(format!(
                     "column slice [{start}..{end}) not aligned to grid tile[1]={tile_k}"
                 ));
             }
             let cs = usize::try_from((start / tile_k) * scale_bytes)
                 .map_err(|_| "grid col start overflow")?;
-            let cl = usize::try_from((len / tile_k) * scale_bytes)
+            let cl = usize::try_from(len.div_ceil(tile_k) * scale_bytes)
                 .map_err(|_| "grid col len overflow")?;
             let total_grid_rows =
                 usize::try_from(batches * grid_n).map_err(|_| "grid rows overflow")?;
@@ -738,7 +741,7 @@ pub fn slice_planar_upload_bytes(
     }
     let tile_n = grid.tile[0];
     let tile_k = grid.tile[1];
-    if !n.is_multiple_of(tile_n) || !k.is_multiple_of(tile_k) {
+    if !n.is_multiple_of(tile_n) || !k.is_multiple_of(Grid::column_step(tile_k)) {
         return Err(format!(
             "shape {full_shape:?} not aligned to scale grid tile [{tile_n}, {tile_k}]"
         ));
@@ -749,7 +752,7 @@ pub fn slice_planar_upload_bytes(
         .ok_or("planar matrix codes bytes overflow usize")?;
     let mat_grid_bytes = usize::try_from(n / tile_n)
         .ok()
-        .and_then(|gr| gr.checked_mul(usize::try_from((k / tile_k) * grid.scale.bytes()).ok()?))
+        .and_then(|gr| gr.checked_mul(usize::try_from(k.div_ceil(tile_k) * grid.scale.bytes()).ok()?))
         .ok_or("planar matrix grid bytes overflow usize")?;
     let mat_total_bytes = mat_codes_bytes
         .checked_add(mat_grid_bytes)

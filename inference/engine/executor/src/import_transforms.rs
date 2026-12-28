@@ -743,6 +743,7 @@ pub(crate) fn stored_scales(descriptor: &WeightDescriptor) -> GgufScales {
 /// registry's (`seismic::Grid`), whose source a weight under it is read as
 /// when the registry registers one.
 pub(crate) fn scale_grid(codes: ScaleCodes, tile: [u64; 2]) -> Grid {
+    const { assert!(ImportTransform::ROW == Grid::ROW) };
     let scale = match codes {
         ScaleCodes::Ue8m0 => GridScale::E8m0,
         ScaleCodes::F32 => GridScale::F32,

@@ -313,6 +313,23 @@ least 2^−117 · 2^−9 = 2^−126, an F32 normal, which a device that flushes 
 A kernel that applies a group's scale after summing its products reorders the arithmetic,
 and admission judges it against α like any other reordering.
 
+## Row-scaled int8 weights
+
+A weight `X` stored as I8 codes `X.weight` `[rows, columns]`, or `[matrices, rows, columns]`,
+has a grid `X.scale` of one column, `[rows, 1]` (with the stack's leading extent): one F32
+scale per whole row, at any width of whole 64-value groups. Its source is `gguf_i8_f32_row`,
+and it is resident as `i8g64`, which repeats the row's scale on every 64 values. A value is its
+code, a two's complement integer q, times its row's scale, one F32 product: 7 significant bits
+times 24, held as its correctly rounded value. The bound on F32 scales above holds here too.
+
+One scale per row lets a product sum in integers over the whole depth. CUDA's dense GEMM on the
+INT8 operand path (`K64 = 2`) also gives each activation row one scale, its largest magnitude
+over 127, accumulates q_w · q_x in int32, and applies the two scales once, after the sum. The
+int32 sum is exact, so the only error beyond the final F32 roundings is the activations' own:
+half a step of the row's scale, where `K64 = 0` has half a step of each 32-value group's. A row
+with one large value therefore loses resolution everywhere, and admission judges `K64 = 2`
+against α on the model's rows.
+
 ## Absorbed latent attention
 
 Multi-head latent attention without positions (GLM-5.3-Flash) stores one latent row c per token,

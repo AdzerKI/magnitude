@@ -414,8 +414,9 @@ impl<'a> Tensors<'a> {
         let stored = self.stored(weight)?;
         if ImportTransform::scale_grid(weight, stored.encoding).is_some() {
             return Err(DefinitionError::new(format!(
-                "row scale {:?} is incompatible with gridded F8_E4M3 weight {weight:?}",
-                row_scale.name
+                "row scale {:?} is incompatible with gridded {} weight {weight:?}",
+                row_scale.name,
+                stored.encoding.ggml_name()
             ))
             .into());
         }
@@ -444,10 +445,10 @@ impl<'a> Tensors<'a> {
         }))
     }
 
-    /// Binds `scale` as the grid of block scales of the F8_E4M3 matrix, or
-    /// stack of matrices, `weight` (`ImportTransform::ScaleBlocks`): `[rows
-    /// / r, columns / c]` (after the stack's extent) for the tiles `[r, c]`
-    /// it tiles each matrix by (`ImportTransform::grid_tile`), of the codes
+    /// Binds `scale` as the grid of block scales of the F8_E4M3 or I8 matrix,
+    /// or stack of matrices, `weight` (`ImportTransform::ScaleBlocks`):
+    /// `[rows / r, columns / c]` (after the stack's extent) for the tiles `[r,
+    /// c]` it tiles each matrix by (`ImportTransform::grid_tile`), of the codes
     /// its stored type names (`ScaleCodes::of_stored`: I8 UE8M0 bytes, F32
     /// scales), so each grid of a file is read in its own codes. Any other
     /// scale is refused, naming it.
@@ -469,7 +470,7 @@ impl<'a> Tensors<'a> {
         };
         let (Some(codes), Some(tile)) = (
             ScaleCodes::of_stored(scale.encoding),
-            ImportTransform::grid_tile(&weight.shape, &scale.shape),
+            ImportTransform::grid_tile(weight.encoding, &weight.shape, &scale.shape),
         ) else {
             return Err(HeaderError::CompanionScale {
                 name: scale.name.clone(),
@@ -480,15 +481,18 @@ impl<'a> Tensors<'a> {
         };
         let activations = match declared {
             None => ScaledActivations::Rounded,
-            Some(ScaledActivations::Mxfp8) if codes == ScaleCodes::Ue8m0 && tile[1] == 32 => {
+            Some(ScaledActivations::Mxfp8)
+                if weight.encoding == Encoding::F8E4M3 && codes == ScaleCodes::Ue8m0 && tile[1] == 32 =>
+            {
                 ScaledActivations::Mxfp8
             }
             Some(other) => {
                 return Err(HeaderError::OperandRecipe {
                     tensor: weight.name.clone(),
                     detail: format!(
-                        "recipe {:?} is incompatible with F8_E4M3 {codes:?} {tile:?} weight",
-                        other.v1_recipe().unwrap_or("rounded")
+                        "recipe {:?} is incompatible with {} {codes:?} {tile:?} weight",
+                        other.v1_recipe().unwrap_or("rounded"),
+                        weight.encoding.ggml_name()
                     ),
                 });
             }
@@ -839,6 +843,30 @@ mod tests {
             let error = open_tensors(&directory).bind(WEIGHT, &stack).unwrap_err();
             assert!(error.to_string().contains(SCALE), "{error}");
         }
+    }
+
+    #[test]
+    fn an_i8_weight_binds_under_its_rows_scales() {
+        for (shape, grid) in [(vec![300, 320], vec![300, 1]), (vec![3, 64, 256], vec![3, 64, 1])] {
+            let weights = |scale| stored(vec![(WEIGHT, shape.clone(), Encoding::I8), (SCALE, scale, Encoding::F32)]);
+            let directory = weights(grid.clone());
+            let mut tensors = open_tensors(&directory);
+            let weight = tensors.bind(WEIGHT, &shape).unwrap();
+            assert_eq!(
+                weight.transforms,
+                [ImportTransform::ScaleBlocks {
+                    tensor: SCALE.into(),
+                    tile: [1, ImportTransform::ROW],
+                    codes: ScaleCodes::F32,
+                    activations: ScaledActivations::Rounded,
+                }]
+            );
+            tensors.finish().unwrap();
+            let error = open_tensors(&weights(vec![7, 1])).bind(WEIGHT, &shape).unwrap_err();
+            assert!(matches!(&error, HeaderError::CompanionScale { name, .. } if name == SCALE), "{error}");
+        }
+        let error = open_tensors(&stored(vec![(WEIGHT, SHAPE.to_vec(), Encoding::I8)])).bind(WEIGHT, &SHAPE).unwrap_err();
+        assert!(matches!(&error, HeaderError::MissingWeight(name) if name == SCALE), "{error}");
     }
 
     /// A grid of a type that holds no codes, a grid that does not divide
