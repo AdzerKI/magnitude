@@ -765,6 +765,44 @@ __device__ __forceinline__ void store_packed16_quad(u8 *row, u64 k, u64 K, u32 q
     }
 }
 
+__device__ __forceinline__ void quad_quantize_16_terms(const float (&v)[4], float g, u32 (&codes)[2],
+                                                       u32 (&fields)[2]) {
+    const u32 lane_shift = 4u * (packets::nvfp4::slot_order_nibble(4u * (threadIdx.x & 3u)) & 7u);
+    float rest[4] = {v[0], v[1], v[2], v[3]};
+#pragma unroll
+    for (int term = 0; term < 2; ++term) {
+        float maximum = fmaxf(fmaxf(fabsf(rest[0]), fabsf(rest[1])), fmaxf(fabsf(rest[2]), fabsf(rest[3])));
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
+        const float s = packets::nvfp4::block_scale(maximum, g);
+        const float d = __fmul_rn(g, s);
+        const packets::nvfp4::Thresholds thresholds = packets::nvfp4::Thresholds::of(d);
+        u32 word = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float q;
+            word |= thresholds.code_and_value(rest[j], q) << (4u * packets::nvfp4::slot_order_nibble((u32)j));
+            rest[j] = seismic_fma_rn(-q, d, rest[j]);
+        }
+        codes[term] = word << lane_shift;
+        fields[term] = packets::nvfp4::ue4m3_field(s);
+    }
+}
+
+template <class Packed>
+__device__ __forceinline__ void store_terms16_quad(u8 *row, u64 k, u64 K, const u32 (&codes)[2],
+                                                   const u32 (&fields)[2]) {
+#pragma unroll
+    for (int term = 0; term < 2; ++term) {
+        const u32 word = codes[term] | __shfl_xor_sync(0xffffffffu, codes[term], 2);
+        const u32 other = __shfl_xor_sync(0xffffffffu, word, 1);
+        if (k < K && (threadIdx.x & 3u) == 0u) {
+            *reinterpret_cast<uint2 *>(row + Packed::codes(k / 64, term) + k % 64 / 2) = make_uint2(word, other);
+            row[Packed::scales(K, k / 64, term) + k % 64 / 16] = (u8)fields[term];
+        }
+    }
+}
+
 } // namespace nvfp4_stage
 
 namespace mxfp8_stage {
@@ -873,6 +911,18 @@ struct PackedRows {
         return *reinterpret_cast<const float *>(row + global(K));
     }
 };
+
+struct PackedTermRows {
+    __host__ __device__ static constexpr u64 codes(u64 kblock, int term) { return kblock * 64 + (u64)term * 32; }
+    __host__ __device__ static constexpr u64 scales(u64 K, u64 kblock = 0, int term = 0) {
+        return K + kblock * 8 + (u64)term * 4;
+    }
+    __host__ __device__ static constexpr u64 global(u64 K) { return K + K / 8; }
+};
+
+template <int TERMS> __device__ __forceinline__ float packed_row_global(const u8 *row, u64 K) {
+    return *reinterpret_cast<const float *>(row + (TERMS == 2 ? PackedTermRows::global(K) : PackedRows::global(K)));
+}
 
 // MXFP8 operand rows packed for SM120 `mxf8f6f4` FP8 tensor operations: a row
 // of K values holds K bytes of E4M3FN codes in `slot_s8` order per 16-value
@@ -1392,6 +1442,62 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
         if (threadIdx.x == 0)
             *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
     }
+}
+
+template <class Pro> __device__ __forceinline__ void form_term_row(const Pro &pro, u32 m, u64 K, u8 *row) {
+    static_assert(Pro::FACTORS == 0, "term rows are formed of a factor-free prologue");
+    __shared__ float scratch[32];
+    const float factors[1] = {0.0f};
+    const bool vec4 = pro_can_vec4(pro, m);
+    const float g = nvfp4_stage::row_global(pro, factors, m, K, scratch);
+    const u64 step = (u64)blockDim.x * 4ull;
+    for (u64 base = 0; base + (u64)(threadIdx.x & ~31u) * 4ull < K; base += step) {
+        const u64 k = base + (u64)threadIdx.x * 4ull;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (k < K)
+            pro_load4(pro, vec4, factors, m, k, v);
+        u32 codes[2], fields[2];
+        nvfp4_stage::quad_quantize_16_terms(v, g, codes, fields);
+        nvfp4_stage::store_terms16_quad<PackedTermRows>(row, k, K, codes, fields);
+    }
+    if (threadIdx.x == 0)
+        *reinterpret_cast<float *>(row + PackedTermRows::global(K)) = g;
+}
+
+template <u64 K, int THREADS, bool WARP, class Pro>
+__device__ __forceinline__ void form_term_row_in_place(const Pro &pro, u32 m, u8 *row) {
+    static_assert(Pro::FACTORS == 0, "term rows are formed of a factor-free prologue");
+    constexpr int LANES = WARP ? 32 : THREADS;
+    constexpr int PASSES = (int)((K / 4 + LANES - 1) / LANES);
+    const u32 lane = WARP ? threadIdx.x & 31u : threadIdx.x;
+    const float factors[1] = {0.0f};
+    const bool vec4 = pro_can_vec4(pro, m);
+    float g;
+    if constexpr (WARP) {
+        g = nvfp4_stage::row_global_warp(pro, m, K, lane);
+    } else {
+        __shared__ float scratch[32];
+        g = nvfp4_stage::row_global(pro, factors, m, K, scratch);
+    }
+    u32 codes[PASSES][2], fields[PASSES][2];
+#pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const u64 k = (u64)p * LANES * 4ull + (u64)lane * 4ull;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (k < K)
+            pro_load4(pro, vec4, factors, m, k, v);
+        nvfp4_stage::quad_quantize_16_terms(v, g, codes[p], fields[p]);
+    }
+    if constexpr (WARP)
+        __syncwarp();
+    else
+        __syncthreads();
+#pragma unroll
+    for (int p = 0; p < PASSES; ++p)
+        nvfp4_stage::store_terms16_quad<PackedTermRows>(row, (u64)p * LANES * 4ull + (u64)lane * 4ull, K, codes[p],
+                                                        fields[p]);
+    if (lane == 0u)
+        *reinterpret_cast<float *>(row + PackedTermRows::global(K)) = g;
 }
 
 // Single-warp quantization of one factor-free row (`Pro::FACTORS == 0`) into

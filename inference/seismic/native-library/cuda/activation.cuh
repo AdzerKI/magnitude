@@ -246,6 +246,10 @@ __device__ __forceinline__ u32 e2m1_code(float q) {
     return index | (q < 0.0f ? 8u : 0u);
 }
 
+__host__ __device__ constexpr u32 slot_order_nibble(u32 value) {
+    return ((value & 2u) >> 1) | ((value & 8u) >> 2) | ((value & 1u) << 2) | ((value & 4u) << 1);
+}
+
 } // namespace nvfp4
 
 // ---------------------------------------------------------------------------

@@ -153,7 +153,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
                                                         (projection::u64)expert,                           \
                                                         SEISMIC_UP_SCALE_STRIDE_1),                        \
             projection::ScaleRef<false>{1.0f});                                                            \
-        constexpr bool STAGED = S8 || (UP_RECIPE != 0);                                                    \
+        constexpr bool STAGED = S8 || (UP_RECIPE != 0) || Operands::FP4;                                   \
         const auto source = routed::grouped_rows(                                                          \
             projection::gemm_source<S8, UP_ENTRIES, UP_GROUP64>(                                           \
                 STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)                                        \

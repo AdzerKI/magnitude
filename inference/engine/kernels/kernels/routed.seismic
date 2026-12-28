@@ -575,15 +575,16 @@ projection routed for cuda:
     let NVFP4_DOWN = min(1, sum(W, (1 - FIRST) * (min(1, operands(W)) - min(1, operands(W) / 3)))) for grouped
     let NVFP4_EXPAND_ACTIVE = device.fp4_mma * STACKED * (1 - INT8) * NVFP4_EXPAND for grouped
     let NVFP4_DOWN_ACTIVE = device.fp4_mma * STACKED * (1 - INT8) * NVFP4_DOWN for grouped
-    let NVFP4_DOWN_FUSED = NVFP4_DOWN_ACTIVE * (1 - OPERAND) for grouped
+    let NVFP4_DOWN_FUSED = NVFP4_DOWN_ACTIVE * (1 - min(1, OPERAND)) for grouped
+    let FP4_TERMS = OPERAND / 2 * device.fp4_mma * STACKED * (1 - INT8) * (1 - min(1, sum(W, operands(W)))) for grouped
     let MXFP8_EXPAND = device.fp4_mma * STACKED * (1 - INT8) * min(1, sum(W, FIRST * min(1, operands(W) / 3)) / SERVED) for grouped
     let MXFP8_DOWN = device.fp4_mma * STACKED * (1 - INT8) * min(1, sum(W, (1 - FIRST) * min(1, operands(W) / 3))) for grouped
-    let EXPAND_SHARED = MXFP8_EXPAND * ((EXPAND_STAGES + (SERVED - 1) * min(1, BM / 128)) * (BM * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * BM * 16) + NVFP4_EXPAND_ACTIVE * ((3 + min(1, BM / 128)) * (BM * 48 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE) * (EXPAND_STAGES * (BM * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
-    let DOWN_SHARED = MXFP8_DOWN * (DOWN_STAGES * (DOWN_BM * 64 + DOWN_CODES) + DOWN_RECORDS + 2 * DOWN_BM * 16) + NVFP4_DOWN_ACTIVE * ((3 + min(1, DOWN_BM / 128)) * (DOWN_BM * 48 + DOWN_CODES) + DOWN_RECORDS) + (1 - MXFP8_DOWN - NVFP4_DOWN_ACTIVE) * (DOWN_STAGES * (DOWN_BM * A_ROW + DOWN_CODES) + DOWN_RECORDS + DOWN_COEF) for grouped
+    let EXPAND_SHARED = MXFP8_EXPAND * ((EXPAND_STAGES + (SERVED - 1) * min(1, BM / 128)) * (BM * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * BM * 16) + NVFP4_EXPAND_ACTIVE * ((3 + min(1, BM / 128)) * (BM * 48 + EXPAND_CODES) + EXPAND_RECORDS) + FP4_TERMS * (3 * (BM * 80 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE - FP4_TERMS) * (EXPAND_STAGES * (BM * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
+    let DOWN_SHARED = MXFP8_DOWN * (DOWN_STAGES * (DOWN_BM * 64 + DOWN_CODES) + DOWN_RECORDS + 2 * DOWN_BM * 16) + NVFP4_DOWN_ACTIVE * ((3 + min(1, DOWN_BM / 128)) * (DOWN_BM * 48 + DOWN_CODES) + DOWN_RECORDS) + FP4_TERMS * (3 * (DOWN_BM * 80 + DOWN_CODES) + DOWN_RECORDS) + (1 - MXFP8_DOWN - NVFP4_DOWN_ACTIVE - FP4_TERMS) * (DOWN_STAGES * (DOWN_BM * A_ROW + DOWN_CODES) + DOWN_RECORDS + DOWN_COEF) for grouped
     let COMBINE_DOWN_SHARED = EXPAND_STAGES * (BM * A_ROW + DOWN_CODES) + DOWN_RECORDS + DOWN_COEF for grouped
-    let EXPAND_SHARED_64 = MXFP8_EXPAND * (2 * (64 * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * 64 * 16) + NVFP4_EXPAND_ACTIVE * (3 * (64 * 48 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE) * (2 * (64 * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
-    let EXPAND_SHARED_128 = MXFP8_EXPAND * ((2 + (SERVED - 1)) * (128 * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * 128 * 16) + NVFP4_EXPAND_ACTIVE * (4 * (128 * 48 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE) * (2 * (128 * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
-    let DOWN_SHARED_128 = MXFP8_DOWN * (2 * (128 * 64 + DOWN_CODES) + DOWN_RECORDS + 2 * 128 * 16) + NVFP4_DOWN_ACTIVE * (4 * (128 * 48 + DOWN_CODES) + DOWN_RECORDS) + (1 - MXFP8_DOWN - NVFP4_DOWN_ACTIVE) * (2 * (128 * A_ROW + DOWN_CODES) + DOWN_RECORDS + DOWN_COEF) for grouped
+    let EXPAND_SHARED_64 = MXFP8_EXPAND * (2 * (64 * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * 64 * 16) + NVFP4_EXPAND_ACTIVE * (3 * (64 * 48 + EXPAND_CODES) + EXPAND_RECORDS) + FP4_TERMS * (3 * (64 * 80 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE - FP4_TERMS) * (2 * (64 * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
+    let EXPAND_SHARED_128 = MXFP8_EXPAND * ((2 + (SERVED - 1)) * (128 * 64 + EXPAND_CODES) + EXPAND_RECORDS + 2 * 128 * 16) + NVFP4_EXPAND_ACTIVE * (4 * (128 * 48 + EXPAND_CODES) + EXPAND_RECORDS) + FP4_TERMS * (3 * (128 * 80 + EXPAND_CODES) + EXPAND_RECORDS) + (1 - MXFP8_EXPAND - NVFP4_EXPAND_ACTIVE - FP4_TERMS) * (2 * (128 * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) for grouped
+    let DOWN_SHARED_128 = MXFP8_DOWN * (2 * (128 * 64 + DOWN_CODES) + DOWN_RECORDS + 2 * 128 * 16) + NVFP4_DOWN_ACTIVE * (4 * (128 * 48 + DOWN_CODES) + DOWN_RECORDS) + FP4_TERMS * (3 * (128 * 80 + DOWN_CODES) + DOWN_RECORDS) + (1 - MXFP8_DOWN - NVFP4_DOWN_ACTIVE - FP4_TERMS) * (2 * (128 * A_ROW + DOWN_CODES) + DOWN_RECORDS + DOWN_COEF) for grouped
     let Q_WARP = max(INT8, 1 - min(1, N / 8193)) for grouped
     let TILE_BLOCKS = STACKED * B + (1 - STACKED) for grouped
     let PRODUCT_ROWS = STACKED * B * T + (1 - STACKED) * M for grouped
@@ -608,9 +609,9 @@ projection routed for cuda:
         # (`device.fp4_mma == 0`) defaults unchanged.
         arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1) and (device.fp4_mma == 0 or STACKED == 0 or any(W, form(W, GEMM_FOLD) == 1 or axis(W, COEFF) != 1 or axis(W, COEFF_BIAS) != 0 or axis(W, COEFF_GROUP) > 16 or row_bytes(W, codes, 64) > 32))) reference 0 for grouped,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
-        arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (OPERAND == 1 and NVFP4_DOWN_ACTIVE == 1) for grouped,
+        arithmetic OPERAND in [0, 1, 2] default greatest where OPERAND == 0 or (OPERAND == 1 and NVFP4_DOWN_ACTIVE == 1) for grouped,
         BM in [64, 128, 32] default greatest where (STACKED == 1 and (BM == 32 or BM == 64 or (BM == 128 and ((MXFP8_EXPAND == 1 and device.units > 64) or any(W, axis(W, CODES) == 8)) and EXPAND_SHARED_128 <= device.shared_bytes_per_group and DOWN_SHARED_128 <= device.shared_bytes_per_group))) or (STACKED == 0 and ((BM == 32 and ceil_div(WIDTH, 128) * 8 < device.units) or (BM == 64 and ceil_div(WIDTH, 128) * 8 >= device.units))) for grouped,
-        DOWN_BM in [64, 128, 32] default greatest where DOWN_BM == BM or (STACKED == 1 and BM == 64 and DOWN_BM == 128 and NVFP4_DOWN_ACTIVE == 1 and DOWN_SHARED_128 + 1024 <= HALF_SM_SHARED) for grouped,
+        DOWN_BM in [64, 128, 32] default greatest where DOWN_BM == BM or (STACKED == 1 and BM == 64 and DOWN_BM == 128 and (NVFP4_DOWN_ACTIVE == 1 or FP4_TERMS == 1) and DOWN_SHARED_128 + 1024 <= HALF_SM_SHARED) for grouped,
         arithmetic SPLIT in [1, 2, 4] default least where (STACKED == 1 and SPLIT == 1) or (STACKED == 0 and ((SPLIT == 1 and (WIDTH < 512 or ceil_div(N, 128) * 8 >= device.units)) or (SPLIT == 2 and (WIDTH < 2048 or ceil_div(N, 128) * 8 * 2 >= device.units)) or SPLIT == 4)) for grouped)
     where each(W, WIDTH % 64 == 0)
     where (STACKED == 1 or BM != 128) for grouped
@@ -622,13 +623,14 @@ projection routed for cuda:
     # 448 with deferred per-row/tensor scales and codes up to ±120, which overflow
     # FP16 operands and FP16 MMA accumulators (`OPERAND == 1`); forbid `OPERAND == 1`.
     where (OPERAND == 0 or (INT8 == 0 and each(W, axis(W, CODES) != 8))) for grouped
+    where (OPERAND != 2 or (FP4_TERMS == 1 and each(W, form(W, INT8) == 1 and form(W, GEMM_FOLD) == 0 and axis(W, COEFF) == 1 and axis(W, COEFF_BIAS) == 0 and axis(W, COEFF_GROUP) == 16 and row_bytes(W, codes, 64) == 32))) for grouped
     where (INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1))) for grouped
     where (K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))))) for grouped
     scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or SHARED_ROW_FITS_ALWAYS == 0 or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
     each W:
         scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_FITS_ALWAYS == 0) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
         scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_FITS_ALWAYS == 0) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
-    scratch staged bytes (M * WIDTH * (2 - INT8)) when (STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
+    scratch staged bytes (M * WIDTH * (2 - INT8)) when (STACKED == 0 and OPERAND == 1) or INT8 == 1 or OPERAND == 2 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
     scratch groups bytes (M * WIDTH / 4) when INT8 == 1 for grouped
     scratch product bytes (ceil_div(B, CD) * T * N * 2) when STACKED == 1 and INT8 == 0 for grouped
     scratch product bytes (M * N * 2) when STACKED == 0 and (INT8 == 0 or SPLIT > 1) for grouped
@@ -691,7 +693,7 @@ projection routed for cuda:
         reads (INT8, BM, DOWN_BM)
         threadgroups (1, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch stage for grouped when ((STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
+    launch stage for grouped when ((STACKED == 0 and OPERAND == 1) or INT8 == 1 or FP4_TERMS == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, K64, OPERAND)
         staging
         threadgroups (M, 1, 1)
@@ -712,7 +714,7 @@ projection routed for cuda:
         reads (INT8, OPERAND, SPLIT)
         threadgroups (ceil_div(M * N, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch quantize for grouped when STACKED == 1 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
+    launch quantize for grouped when STACKED == 1 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, K64, OPERAND)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
         grid (quantize_grid)
@@ -738,7 +740,7 @@ projection routed for cuda:
         grid (expand_grid)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (EXPAND_SHARED)
-    launch quantize1 for grouped when STACKED == 1 and CD >= 2 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
+    launch quantize1 for grouped when STACKED == 1 and CD >= 2 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, K64, OPERAND)
         alike (quantize)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
@@ -762,7 +764,7 @@ projection routed for cuda:
         grid (expand_grid)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (EXPAND_SHARED)
-    launch quantize2 for grouped when STACKED == 1 and CD >= 3 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
+    launch quantize2 for grouped when STACKED == 1 and CD >= 3 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, K64, OPERAND)
         alike (quantize)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)
@@ -786,7 +788,7 @@ projection routed for cuda:
         grid (expand_grid)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (EXPAND_SHARED)
-    launch quantize3 for grouped when STACKED == 1 and CD >= 4 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
+    launch quantize3 for grouped when STACKED == 1 and CD >= 4 and INT8 == 0 and NVFP4_DOWN_FUSED == 0 and (FP4_TERMS == 1 or any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, K64, OPERAND)
         alike (quantize)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 1 + 7 * Q_WARP), 1, 1)

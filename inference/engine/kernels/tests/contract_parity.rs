@@ -2431,6 +2431,13 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
         on_sm120.admits(&int8_on).is_ok(),
         "INT8=1 must remain admitted in the search space for nvfp4g16"
     );
+    let fp4_terms = |device: &OverrideDevice| {
+        let on_device = imp.at_device(device);
+        let spec = on_device.default_specialization(&statics).expect("default spec");
+        on_device.admits(&spec.with_param("INT8", 0).with_param("OPERAND", 2)).is_ok()
+    };
+    assert!(fp4_terms(&sm120), "SM120 must admit two FP4 terms for nvfp4g16");
+    assert!(!fp4_terms(&sm89), "SM89 has no FP4 tensor operations");
 
     // SM86/SM89 (fp4_mma=0): routed_experts [nvfp4g16@mma16] keeps INT8=1 default.
     let sm89_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(

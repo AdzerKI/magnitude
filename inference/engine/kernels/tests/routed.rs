@@ -15737,6 +15737,23 @@ fn cuda_routed_nvfp4_operand1_f16_acc_parity() {
             assert_eq!(non_finite, 0, "BM={bm}: {non_finite} non-finite values");
             assert!(r_bf16 <= 8.0, "BM={bm}: r_bf16={r_bf16:.4} > 8.0");
         }
+        for (bm, down_bm) in [(32u64, 32u64), (64, 64), (64, 128), (128, 128)] {
+            let params = [("INT8", 0), ("OPERAND", 2), ("BM", bm), ("DOWN_BM", down_bm)];
+            let Ok(k_cand) = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &params)) else {
+                eprintln!("cuda_routed_nvfp4_fp4_terms BM={bm} DOWN_BM={down_bm}: not admitted on this device");
+                continue;
+            };
+            let cand_vals = read_bf16(&k_cand.call(&charges, make_args()).unwrap().value);
+            assert!(cand_vals.iter().all(|v| v.is_finite()), "BM={bm} DOWN_BM={down_bm}: non-finite values");
+            let (mut error, mut reference) = (0.0f64, 0.0f64);
+            for (&c, &r) in cand_vals.iter().zip(ref_vals.iter()) {
+                error += (f64::from(c) - f64::from(r)).powi(2);
+                reference += f64::from(r).powi(2);
+            }
+            let relative = (error / reference).sqrt();
+            eprintln!("cuda_routed_nvfp4_fp4_terms BM={bm} DOWN_BM={down_bm}: relative RMS {relative:.5}");
+            assert!(relative <= 0.02, "BM={bm} DOWN_BM={down_bm}: relative RMS {relative:.5} > 0.02");
+        }
     }
 }
 

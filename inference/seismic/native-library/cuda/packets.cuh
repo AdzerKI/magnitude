@@ -2373,6 +2373,26 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         for (int h = 0; h < 2; ++h)
             sb[h] = *reinterpret_cast<const u32 *>(records + (row0 + h * 8 + g) * RECORD + (kblock % 4) * 4);
     }
+    template <int RECORD>
+    __device__ static __forceinline__ void fp4_term_fragments(const u8 *chunk, const u8 *records, u32 row0,
+                                                              u64 kblock, u32 lane, u32 (&b)[2][2], u32 (&sb)[2]) {
+        static_assert(DIRECT_OPERAND_SCALE && !NVFP4_OPERANDS && P::CHUNK_BYTES == 16 && SUPER_WORDS == 4,
+                      "FP4 term fragments are E2M1 codes in slot order under a UE4M3 scale word a k-block");
+        const u32 g = lane / 4, t = lane % 4;
+        const u8 *pair = chunk + (4 * g + 2 * (t % 2)) * 16;
+        const uint4 first = *reinterpret_cast<const uint4 *>(pair);
+        const uint4 second = *reinterpret_cast<const uint4 *>(pair + 16);
+        const u32 x[2] = {t < 2 ? first.x : first.y, t < 2 ? first.z : first.w};
+        const u32 y[2] = {t < 2 ? second.x : second.y, t < 2 ? second.z : second.w};
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            b[0][half] = (x[half] & 0x0F0F0F0Fu) | ((y[half] & 0x0F0F0F0Fu) << 4);
+            b[1][half] = ((x[half] >> 4) & 0x0F0F0F0Fu) | (y[half] & 0xF0F0F0F0u);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            sb[h] = *reinterpret_cast<const u32 *>(records + (row0 + h * 8 + g) * RECORD + (kblock % 4) * 4);
+    }
     // MXFP8 tensor operations over MXFP8 weights: the B fragments of one
     // 32-value half `half` (0: k 0..31, 1: k 32..63) of a staged k-block for
     // both 8-row halves `h_row` (0: rows g, 1: rows g + 8) in slot order
