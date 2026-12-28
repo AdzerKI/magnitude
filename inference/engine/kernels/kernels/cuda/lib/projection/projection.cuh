@@ -6029,6 +6029,14 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
 template <class W> __host__ __device__ constexpr bool s8_weight_row() {
     return Same<W, NoWeight>::value || packets::RowScaledOf<W>::value;
 }
+template <unsigned K64, bool S8, class... Ws> __host__ __device__ constexpr unsigned s8_fold() {
+    if constexpr (K64 == 2u) {
+        static_assert((s8_weight_row<Ws>() && ...), "K64 = 2 sums products of row-scaled weights");
+        return S8 ? 2u : 0u;
+    } else {
+        return K64 != 0u && s8_group64<S8, Ws...>() ? 1u : 0u;
+    }
+}
 
 template <class Shape, bool ENTRIES, bool PAIR, class WA, class WB, class Fragment>
 __device__ __forceinline__ void gemm_tiles_s8_row(int (&acc)[2][Shape::NJ][Shape::MI][2][4], const WA &wa,

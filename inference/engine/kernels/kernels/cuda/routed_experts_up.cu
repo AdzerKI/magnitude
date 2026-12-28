@@ -269,7 +269,7 @@ __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
                     SEISMIC_STATIC_RHT != 0 ? ROUTED_UP_RHT_PRODUCT_PTR                                    \
                                             : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT),                 \
                     SEISMIC_DIM_F, projection::AllRows{}},                                                 \
-                (projection::u32)local_row, SEISMIC_DIM_F,                                                 \
+                (projection::u32)local_row, (projection::u32)(chunk_b * SEISMIC_DIM_T), SEISMIC_DIM_F,     \
                 SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),                                         \
                 reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)));           \
         } else if constexpr (SEISMIC_DIM_F <= 8192) {                                                      \

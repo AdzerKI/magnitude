@@ -1762,12 +1762,17 @@ __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals,
     }
 }
 
-__device__ __forceinline__ float block_peak(float peak) {
-    __shared__ float peaks[32];
-    const u32 warps = blockDim.x >> 5u;
+__device__ __forceinline__ float warp_peak(float peak) {
 #pragma unroll
     for (int step = 16; step > 0; step >>= 1)
         peak = packets::peak_with(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+    return peak;
+}
+
+__device__ __forceinline__ float block_peak(float peak) {
+    __shared__ float peaks[32];
+    const u32 warps = blockDim.x >> 5u;
+    peak = warp_peak(peak);
     if ((threadIdx.x & 31u) == 0u)
         peaks[threadIdx.x >> 5u] = peak;
     __syncthreads();
@@ -1777,10 +1782,11 @@ __device__ __forceinline__ float block_peak(float peak) {
 }
 
 template <class Pro>
-__device__ __forceinline__ float row_peak(const Pro &pro, const float *factors, u32 m, u64 K) {
+__device__ __forceinline__ float thread_peak(const Pro &pro, const float *factors, u32 m, u64 K, u32 thread,
+                                             u32 threads) {
     const bool vec4 = pro_can_vec4(pro, m);
     float peak = 0.0f;
-    for (u64 k = (u64)threadIdx.x * 4ull; k < K; k += (u64)blockDim.x * 4ull) {
+    for (u64 k = (u64)thread * 4ull; k < K; k += (u64)threads * 4ull) {
         float v[4];
         if (vec4) {
             pro_value4(pro, factors, m, k, v);
@@ -1793,7 +1799,12 @@ __device__ __forceinline__ float row_peak(const Pro &pro, const float *factors, 
         for (int j = 0; j < 4; ++j)
             peak = packets::peak_with(peak, v[j]);
     }
-    return block_peak(peak);
+    return peak;
+}
+
+template <class Pro>
+__device__ __forceinline__ float row_peak(const Pro &pro, const float *factors, u32 m, u64 K) {
+    return block_peak(thread_peak(pro, factors, m, K, threadIdx.x, blockDim.x));
 }
 
 template <int RHT_MODE, class Pro>
@@ -1906,14 +1917,18 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u32 M, u64 K
 // Single-warp quantization of one plain activation row (`Pro::FACTORS == 0`,
 // no block-wide barrier) into its s8 codes and (d, d * sum q) groups, bit-for-bit
 // identical to `stage_row_s8`. Lets a 256-thread CTA process 8 rows in parallel.
-template <bool ENTRIES, bool GROUP64 = false, class Pro>
-__device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, u8 *q, float2 *groups) {
+template <bool ENTRIES, unsigned GROUP64 = 0u, class Pro>
+__device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u32 M, u64 K, u8 *q, float2 *groups) {
     static_assert(Pro::FACTORS == 0, "stage_row_s8_warp requires a factor-free prologue");
     const float factors[1] = {0.0f};
     const bool vec4 = pro_can_vec4(pro, m);
+    u8 *const q_row = q + S8Layout<GROUP64>{K, M}.row(m);
+    float peak = 0.0f;
+    if constexpr (GROUP64 == 2u)
+        peak = warp_peak(thread_peak(pro, factors, m, K, threadIdx.x & 31u, 32u));
     for (u64 group = threadIdx.x & 31u; group < K / 32; group += 32) {
         float values[32];
-        float maximum = 0.0f;
+        float maximum = peak;
         const u64 base = group * 32;
         if (vec4) {
 #pragma unroll
@@ -1936,7 +1951,7 @@ __device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, 
                 maximum = packets::peak_with(maximum, values[j]);
             }
         }
-        if constexpr (GROUP64)
+        if constexpr (GROUP64 == 1u)
             maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
@@ -1952,9 +1967,7 @@ __device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, 
             }
             words[w] = word;
         }
-        uint4 *out = reinterpret_cast<uint4 *>(q + (u64)m * K + group * 32);
-        out[0] = make_uint4(words[0], words[1], words[2], words[3]);
-        out[1] = make_uint4(words[4], words[5], words[6], words[7]);
+        store_s8_group<GROUP64>(q_row, m, M, K, group, words);
         groups[(u64)m * (K / 32) + group] = make_float2(d, d * (float)total);
     }
 }

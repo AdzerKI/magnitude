@@ -11,7 +11,7 @@ mod declared;
 use magnitude_kernels::{
     dense_expand, dense_output, dense_up, embedding_rows, gated_delta_project, project_rows,
     readout_features_rows, readout_head_rows, readout_project_rows, readout_selected_rows,
-    sample_rows, shape_rows, short_conv_project,
+    routed_combine, sample_rows, shape_rows, short_conv_project,
 };
 mod cuda_common;
 
@@ -2485,6 +2485,106 @@ fn mixed_segmented_gated_delta_parity(
             rel_rms <= max_rel_rms,
             "mixed segmented gated_delta_project {name} relative RMS {rel_rms:.6} exceeds {max_rel_rms}"
         );
+    }
+}
+
+#[test]
+fn cuda_routed_combine_k64_row_fold_i8g64_parity() {
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let (h, s, t) = (1024usize, 256usize, 32usize);
+    let mut rng = Rng(6403);
+    let gate = weight(&device, Format::I8_ROW, s, h, &mut rng);
+    let up = weight(&device, Format::I8_ROW, s, h, &mut rng);
+    let down = weight(&device, Format::I8_ROW, h, s, &mut rng);
+    let element = Format::I8_ROW.resident();
+    let entry = routed_combine::native_entry_with(routed_combine::Elements {
+        A: Element::bf16(),
+        SGW: element,
+        SUW: element,
+        SDW: element,
+    });
+    let absent = f32_tensor(&device, &[0], &[]);
+    let no_rht = i32_tensor(&device, &[0, 0], &[]);
+    let expert_output = bf16_tensor(&device, &[1, t as u64, h as u64], &vec![0.0; t * h]);
+    let projected = |x: &[f32], w: &Weight, k: usize| -> Vec<f32> {
+        quantize_with_group(x, k, k)
+            .0
+            .chunks_exact(k)
+            .flat_map(|x| {
+                w.values
+                    .chunks_exact(k)
+                    .map(move |w| bf16_round(x.iter().zip(w).map(|(x, w)| f64::from(*x) * w).sum::<f64>() as f32))
+            })
+            .collect()
+    };
+    for rows in [40, 70, 200, 256] {
+        let m = rows as u64;
+        let x: Vec<f32> = (0..rows * h).map(|_| bf16_round(rng.uniform(-1.5, 1.5))).collect();
+        let coefficients: Vec<f32> = (0..rows).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let product: Vec<f32> = projected(&x, &gate, h)
+            .iter()
+            .zip(&projected(&x, &up, h))
+            .map(|(g, u)| bf16_round(bf16_round(g / (1.0 + (-g).exp())) * u))
+            .collect();
+        let expected: Vec<f32> = projected(&product, &down, s)
+            .chunks_exact(h)
+            .zip(&coefficients)
+            .flat_map(|(row, c)| row.iter().map(move |v| v * c))
+            .collect();
+        let residual = f32_tensor(&device, &[m, h as u64], &vec![0.0; rows * h]);
+        let inject = f32_tensor(&device, &[m, 0], &[]);
+        let inverse = i32_tensor(&device, &[m, 1], &vec![-1; rows]);
+        let scores = f32_tensor(&device, &[m, 1], &vec![0.0; rows]);
+        let normalized = bf16_tensor(&device, &[m, h as u64], &x);
+        let coefficient = f32_tensor(&device, &[m], &coefficients);
+        for mapping in [&[][..], &[("BM", 32)], &[("BM", 64), ("SPLIT", 2)]] {
+            let params = [&[("INT8", 1), ("K64", 2)][..], mapping].concat();
+            let spec = declared::declared(
+                &device,
+                &entry,
+                |dim| match dim {
+                    "H" => h as u64,
+                    "S" => s as u64,
+                    "SN" | "K" => 1,
+                    "IN" | "SGS" | "SUS" | "SDS" | "SRHT" | "SRHTD" => 0,
+                    other => panic!("unexpected static {other}"),
+                },
+                &params,
+            )
+            .unwrap();
+            let actual = read_f32(
+                &declared::prepared(&device, &entry, &spec)
+                    .unwrap()
+                    .call(
+                        &charges,
+                        routed_combine::Args {
+                            residual: &residual,
+                            inject: &inject,
+                            expert_output: &expert_output,
+                            inverse: &inverse,
+                            scores: &scores,
+                            normalized: &normalized,
+                            coefficient: &coefficient,
+                            shared_gate: &gate.tensor,
+                            shared_up: &up.tensor,
+                            shared_down: &down.tensor,
+                            shared_gate_scale: &absent,
+                            shared_up_scale: &absent,
+                            shared_down_scale: &absent,
+                            srht: &no_rht,
+                            srht_down: &no_rht,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+            );
+            assert_eq!(actual.len(), expected.len());
+            let squares = |values: &mut dyn Iterator<Item = f64>| values.map(|v| v * v).sum::<f64>();
+            let error = squares(&mut actual.iter().zip(&expected).map(|(a, e)| f64::from(*a) - f64::from(*e)));
+            let relative = (error / squares(&mut expected.iter().map(|e| f64::from(*e)))).sqrt();
+            assert!(relative <= 2e-3, "routed_combine rows {rows} {params:?}: relative RMS {relative:.6}");
+        }
     }
 }
 
