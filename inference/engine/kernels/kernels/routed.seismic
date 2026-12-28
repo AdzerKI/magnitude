@@ -1941,7 +1941,7 @@ native routed_combine for metal from "metal/routed_combine.metal":
 # unpermutes the grouped expert outputs (2 launches). (Metal: 3 launches.)
 native routed_combine for cuda from "cuda/routed_combine.cu":
     static (H, SN, IN, K, S, SGS, SUS, SDS, SRHT, SRHTD)
-    where (OPERAND == 0 and (INT8 == 0 or (axis(SGW, CODES) == 8 and axis(SUW, CODES) == 8 and axis(SDW, CODES) == 8))) or (SRHT == 0 and SRHTD == 0)
+    where ((OPERAND == 0 and (INT8 == 0 or (axis(SGW, CODES) == 8 and axis(SUW, CODES) == 8 and axis(SDW, CODES) == 8))) or (SRHT == 0 and SRHTD == 0)) and (K64 < 2 or SRHTD == 0)
     project routed grouped (shared_gate, shared_up) down (shared_down)
     scratch rht_staged bytes (M * H * 2) when SRHT != 0 and INT8 == 0
     scratch rht_product bytes (M * S * 2) when SRHTD != 0 and INT8 == 1 and SPLIT == 1
