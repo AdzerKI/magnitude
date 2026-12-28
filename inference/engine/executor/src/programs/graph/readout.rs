@@ -107,14 +107,14 @@ pub(crate) fn reads_progressive_heads(backend: BackendName) -> Result<bool, Stri
 /// The most selected rows a certified selection class serves on `backend`:
 /// the row counts whose levels take less time than the full pass. Metal's
 /// batched projection is bound by its matrix arithmetic, not the bytes it
-/// reads, so only a single row gains. CUDA's top level at its declared
-/// configuration reads one row slower than the full pass (RTX 3090,
-/// Qwen3.6-35B-A3B: 2.09 against 0.70 ms), so it certifies none and reads
-/// the full pass. Zero on a backend without the levels.
+/// reads, so only a single row gains. CUDA's full pass is bound by the bytes
+/// it reads at every verified row count, and the top level reads half of
+/// them. Zero on a backend without the levels.
 pub(crate) fn certified_rows(backend: BackendName) -> u64 {
     match backend {
         BackendName::Metal => 1,
-        BackendName::Cuda | BackendName::Cpu | BackendName::Vulkan => 0,
+        BackendName::Cuda => magnitude_kernels::constants::VERIFY_ROWS,
+        BackendName::Cpu | BackendName::Vulkan => 0,
     }
 }
 
