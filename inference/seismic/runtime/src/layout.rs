@@ -518,7 +518,7 @@ mod tests {
     /// view of none of a stack's rows is addressable, as it is of any type.
     #[test]
     fn an_empty_planar_source_is_a_layout_of_no_bytes() {
-        for name in ["gguf_f8_e4m3_e8m0_1x32", "gguf_f8_e4m3_e8m0_32x32"] {
+        for name in ["gguf_f8_e4m3_e8m0_1x32", "gguf_f8_e4m3_e8m0_32x32", "gguf_i8_f32_row"] {
             let source = registry::representation(name).unwrap();
             for extents in [&[0, 256][..], &[3, 0, 256][..], &[2, 64, 0][..]] {
                 assert_eq!(canonical(source, extents).unwrap().byte_len, 0, "{name} {extents:?}");

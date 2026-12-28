@@ -277,6 +277,13 @@ template <int GROUPS> struct Coefficients {
     float bias[2][GROUPS];
 };
 
+template <class T, class = void> struct RowScaledOf {
+    static constexpr bool value = false;
+};
+template <class T> struct RowScaledOf<T, decltype(void(T::ROW_SCALED))> {
+    static constexpr bool value = T::ROW_SCALED;
+};
+
 namespace detail {
 
 __device__ __forceinline__ float f16_at(const u8 *address) {
@@ -1364,8 +1371,11 @@ template <int ROW_BYTES> struct TileFactors {
 // Direct coefficients: a scale S (with BIAS a bias after it) per GROUP
 // codes, rows holding whole storage groups of STORAGE codes. A 64-code
 // k-block holds GROUPS whole groups, or lies in one group of whole k-blocks
-// (GROUPS 1). WHOLE when rows hold whole superblocks.
-template <class S, int GROUP_, bool BIAS_, int STORAGE, int CODE_EXPONENT> struct Direct {
+// (GROUPS 1). WHOLE when rows hold whole superblocks, ROW_SCALED when every
+// group of a row holds the row's one scale.
+template <class S, int GROUP_, bool BIAS_, int STORAGE, int CODE_EXPONENT, bool ROW_SCALED_> struct Direct {
+    static_assert(!ROW_SCALED_ || !BIAS_, "a row's one scale has no bias");
+    static constexpr bool ROW_SCALED = ROW_SCALED_;
     static constexpr int GROUP = GROUP_;
     // Codes of a superblock, the GEMV's and GEMM's unit of coefficients,
     // and its k-blocks.
@@ -2026,6 +2036,7 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     static constexpr int GROUP = 64 / K::GROUPS;
     static constexpr int GROUPS = K::GROUPS;
     static constexpr bool BIAS = K::BIAS;
+    static constexpr bool ROW_SCALED = RowScaledOf<K>::value;
     static constexpr bool DENSE = false;
     static constexpr bool SCALED_GEMM = SCALED;
     static constexpr int OPERAND_RECIPE = OPERAND_RECIPE_;
@@ -5055,24 +5066,24 @@ struct BiasOf<SEISMIC_BIAS_KIND_SIGNED, SIGN, SIGNED_EXPONENT, SCALE_BITS> {
 
 template <u32 COEFF, u32 CODES, u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE,
           u32 FACTOR_GROUP, int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL,
-          int LOCAL_OFFSET, u32 CARRIED, int SIGNED_EXPONENT>
+          int LOCAL_OFFSET, u32 CARRIED, int SIGNED_EXPONENT, u32 ROW>
 struct CoefficientsOf;
 template <u32 CODES, u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP,
           int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET,
-          u32 CARRIED, int SIGNED_EXPONENT>
+          u32 CARRIED, int SIGNED_EXPONENT, u32 ROW>
 struct CoefficientsOf<SEISMIC_COEFF_DIRECT, CODES, LOW, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP,
                       EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
-                      SIGNED_EXPONENT> {
+                      SIGNED_EXPONENT, ROW> {
     typedef Direct<typename ScaleOf<SCALE>::type, (int)GROUP, BIAS == SEISMIC_BIAS_KIND_MINIMUM, (int)STORAGE,
-                   CODE_EXPONENT>
+                   CODE_EXPONENT, ROW != 0>
         type;
 };
 template <u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
           int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
-          int SIGNED_EXPONENT>
+          int SIGNED_EXPONENT, u32 ROW>
 struct CoefficientsOf<SEISMIC_COEFF_DIRECT, SEISMIC_CODES_TRELLIS, LOW, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE,
                       FACTOR_GROUP, EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
-                      SIGNED_EXPONENT> {
+                      SIGNED_EXPONENT, ROW> {
     typedef TrellisDirect<typename ScaleOf<SCALE>::type, (int)LOW, (int)HIGH> type;
 };
 // Hierarchical coefficients' factors are per factor group; their
@@ -5082,10 +5093,10 @@ struct CoefficientsOf<SEISMIC_COEFF_DIRECT, SEISMIC_CODES_TRELLIS, LOW, HIGH, SC
 // but its sign bit).
 template <u32 CODES, u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP,
           int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET,
-          u32 CARRIED, int SIGNED_EXPONENT>
+          u32 CARRIED, int SIGNED_EXPONENT, u32 ROW>
 struct CoefficientsOf<SEISMIC_COEFF_HIER, CODES, LOW, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP,
                       EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
-                      SIGNED_EXPONENT> {
+                      SIGNED_EXPONENT, ROW> {
     typedef typename ScaleOf<SCALE>::type FS;
     typedef typename BiasOf<BIAS, BIAS_SIGN, SIGNED_EXPONENT, LOCAL_SCALE_BITS>::type B;
     typedef typename LocalOf<LOCAL, LOCAL_SCALE_BITS, LOCAL_OFFSET>::type L;
@@ -5379,7 +5390,7 @@ __device__ __forceinline__ void row_packet8(const W &w, u64 row, u64 rows, u64 p
                             ELEMENT_CAT(P, _COEFF_LOCAL_BITS), ELEMENT_CAT(P, _COEFF_LOCAL_SCALE_BITS),        \
                             ELEMENT_CAT(P, _COEFF_LOCAL),                                                      \
                             ELEMENT_CAT(P, _COEFF_LOCAL_OFFSET), ELEMENT_CAT(P, _COEFF_CARRIED),                \
-                            ELEMENT_CAT(P, _COEFF_SIGNED_BIAS_EXPONENT)>::type
+                            ELEMENT_CAT(P, _COEFF_SIGNED_BIAS_EXPONENT), ELEMENT_CAT(P, _COEFF_ROW)>::type
 
 // A packed element's decoder type, and its value at `pointer`.
 #define PACKETS_DECODER(P)                                                                               \

@@ -841,7 +841,7 @@ pub struct ExternalPacketLayout {
 pub struct GridPlanes {
     pub scale_bytes: u32,
     /// `[rows, columns]` of values each scale scales: a whole number of
-    /// packets along a row.
+    /// packets along a row, or its whole width ([`Grid::ROW`]).
     pub tile: [u32; 2],
 }
 
@@ -2724,11 +2724,12 @@ pub enum GgufScales {
 impl GgufScales {
     /// Every place scales can be: a tensor's own blocks, then each
     /// registered grid.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Own,
         Self::Grid(Grid::REGISTERED[0]),
         Self::Grid(Grid::REGISTERED[1]),
         Self::Grid(Grid::REGISTERED[2]),
+        Self::Grid(Grid::REGISTERED[3]),
     ];
 }
 
@@ -2744,13 +2745,21 @@ impl Grid {
     /// The grids real files carry, each a source of its own: UE8M0 scales
     /// per row of 32 (DeepSeek V4.1's n-gram table) and per 32×32 tile
     /// (its other FP8 weights), and F32 scales per 128×128 tile (an FP8
-    /// checkpoint's `weight_scale_inv`). A tile is registered when a file
-    /// needs it; a weight under any other is refused when planned.
-    pub const REGISTERED: [Self; 3] = [
+    /// checkpoint's `weight_scale_inv`) and per whole row (int8 weights). A
+    /// tile is registered when a file needs it; a weight under any other is
+    /// refused when planned.
+    pub const REGISTERED: [Self; 4] = [
         Self { scale: GridScale::E8m0, tile: [1, 32] },
         Self { scale: GridScale::E8m0, tile: [32, 32] },
         Self { scale: GridScale::F32, tile: [128, 128] },
+        Self { scale: GridScale::F32, tile: [1, Self::ROW] },
     ];
+
+    pub const ROW: u64 = 1 << 30;
+
+    pub const fn column_step(tile_columns: u64) -> u64 {
+        if tile_columns == Self::ROW { 1 } else { tile_columns }
+    }
 }
 
 /// The scale element of a companion grid (`GgufScales::Grid`), the first
@@ -2978,7 +2987,7 @@ const K_SCALES: GgufField<'static> = GgufField {
 
 /// Every GGUF source, its block's fields stated in ggml's block layout
 /// (offsets in bits; d, dmin, m are binary16 unless stated).
-const GGUF_SOURCES: [GgufSource; 38] = [
+const GGUF_SOURCES: [GgufSource; 39] = [
     // block_q3_K: hmask[32] | qs[64] | scales[12] | d. A code: two
     // bits of qs, one of hmask; a scale code: four bits of scales[0..8],
     // two of scales[8..12].
@@ -3369,6 +3378,12 @@ const GGUF_SOURCES: [GgufSource; 38] = [
         name: "gguf_f8_e4m3_f32_128x128",
         resident: "fp8g128",
         block: GgufBlock::Grid(Grid::REGISTERED[2]),
+    },
+    GgufSource {
+        encoding: Encoding::I8,
+        name: "gguf_i8_f32_row",
+        resident: "i8g64",
+        block: GgufBlock::Grid(Grid::REGISTERED[3]),
     },
     // Elastic Matryoshka SignSwap trellis (1..4 binary 8:4:2:1 planes, 256w):
     // [scale_ue4m3: 1B | init_states: ceil(10*p/8) B | plane_0..plane_{p-1}: p*32 B].
@@ -6159,6 +6174,10 @@ mod tests {
                 push(plane("words", PlaneRepackRecipe::BitRoutes(direct_bits(4, 128))));
                 push(plane("scale", PlaneRepackRecipe::BitRoutes(direct_bits(0, 4))));
             }
+            "gguf_i8_f32_row" => {
+                push(plane("words", PlaneRepackRecipe::BitRoutes(direct_bits(4, 64))));
+                push(plane("scale", PlaneRepackRecipe::BitRoutes(direct_bits(0, 4))));
+            }
             "gguf_q5_0" | "gguf_q5_1" => {
                 // block_q5_0: d (f16) | qh[4] | qs[16]; block_q5_1: d | m
                 // (f16) | qh[4] | qs[16]. Value p: the low (p < 16) or high
@@ -7043,7 +7062,7 @@ mod tests {
     /// then a group of codes, converting under E8M0 scales (one byte, 32
     /// codes) into mxfp8g32, under F32 scales (four bytes, 128 codes) into
     /// fp8g128, whose decoders read E4M3 bytes as their values (the
-    /// profile's integers under exponent -9) under that scale; no other
+    /// profile's integers under exponent -9) under that scale; no block
     /// encoding is read under a grid, and no other tile is a source.
     #[test]
     fn f8_e4m3_is_sourced_by_its_scale_grid() {
@@ -7070,11 +7089,54 @@ mod tests {
                 assert_eq!(representation_info(element).representation, resident);
                 if let Some(axes) = decode_axes(element) {
                     assert_eq!((axes.code_exponent, axes.profile().code_exponent), (0, -9));
-                    let CodingAxes::Direct { codes, scale, bias, group: coded } = axes.coding else {
+                    let CodingAxes::Direct { codes, scale, bias, group: coded, row } = axes.coding else {
                         panic!("{resident} is direct");
                     };
-                    assert_eq!((codes, scale, bias, coded), (ValueCodes::E4m3, encoding, false, group as u32));
+                    assert_eq!((codes, scale, bias, coded, row), (ValueCodes::E4m3, encoding, false, group as u32, false));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn i8_is_sourced_by_its_row_scales() {
+        use crate::repr::ValueCodes;
+        let scales = GgufScales::Grid(Grid { scale: GridScale::F32, tile: [1, Grid::ROW] });
+        assert_eq!(gguf_source(Encoding::I8, GgufScales::Own, 256), None);
+        assert_eq!(gguf_source(Encoding::I8, GgufScales::Grid(Grid::REGISTERED[2]), 256), None);
+        assert_eq!(gguf_source(Encoding::F8E4M3, scales, 256), None);
+        assert_eq!(gguf_source(Encoding::I8, scales, 96), None);
+        let source = gguf_source(Encoding::I8, scales, 256).unwrap();
+        assert_eq!(representation_info(source).name, "gguf_i8_f32_row");
+        let packet = external_packet(source).unwrap();
+        assert_eq!((packet.packet_size, packet.logical_group), (68, 64));
+        for columns in [64, 192, 65_536] {
+            assert_eq!(packet.matrix_bytes(48, columns), Some(48 * columns + 48 * 4));
+            let last = columns / 64 - 1;
+            assert_eq!(
+                packet.packet_pieces(48, columns, 9, last),
+                PacketPieces { codes: 9 * columns + last * 64, scale: Some(48 * columns + 9 * 4) }
+            );
+        }
+        for info in representations() {
+            let Some(axes) = decode_axes(info.id) else { continue };
+            let row = matches!(axes.coding, CodingAxes::Direct { row: true, .. });
+            assert_eq!(row, info.representation == "i8g64", "{}", info.name);
+        }
+        for layout in Layout::ALL {
+            let element = conversion_destination(source, layout, OperandRecipe::Rounded).unwrap();
+            assert_eq!(representation_info(element).representation, "i8g64");
+            if let Some(axes) = decode_axes(element) {
+                assert_eq!(
+                    axes.coding,
+                    CodingAxes::Direct {
+                        codes: ValueCodes::Fields(CodeInterpretation::TwosComplement),
+                        scale: ScaleEncoding::F32,
+                        bias: false,
+                        group: 64,
+                        row: true,
+                    }
+                );
             }
         }
     }
@@ -7123,7 +7185,12 @@ mod tests {
     /// source of one plane's packets are its bytes.
     #[test]
     fn a_grid_source_converts_as_its_gathered_packets() {
-        for source in ["gguf_f8_e4m3_e8m0_1x32", "gguf_f8_e4m3_e8m0_32x32", "gguf_f8_e4m3_f32_128x128"] {
+        for source in [
+            "gguf_f8_e4m3_e8m0_1x32",
+            "gguf_f8_e4m3_e8m0_32x32",
+            "gguf_f8_e4m3_f32_128x128",
+            "gguf_i8_f32_row",
+        ] {
             let source = representation(source).unwrap();
             let layout = external_packet(source).unwrap();
             let (matrices, rows, columns) = (2u64, 133u64, 512u64);

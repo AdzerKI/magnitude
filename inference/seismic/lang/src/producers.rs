@@ -122,10 +122,13 @@ impl Weight {
     pub fn value(&self, axis: Axis) -> AxisValue {
         let number = |value: u32| AxisValue::Number(i64::from(value));
         let codes = self.axes.coding.codes();
-        let (group, factor_group, bits, local, carried, bias) = match &self.axes.coding {
-            CodingAxes::Direct { group, bias, .. } => (*group, 0, 0, None, 0, bias.then_some(BiasKind::Minimum)),
+        let (group, row, factor_group, bits, local, carried, bias) = match &self.axes.coding {
+            CodingAxes::Direct { group, row, bias, .. } => {
+                (*group, *row, 0, 0, None, 0, bias.then_some(BiasKind::Minimum))
+            }
             CodingAxes::Hierarchical { factor_group, group, bits, interpretation, locals, .. } => (
                 *group,
+                false,
                 *factor_group,
                 *bits,
                 Some(interpretation.kind()),
@@ -150,6 +153,7 @@ impl Weight {
             Axis::Coeff => AxisValue::Coeff(self.axes.coding.kind()),
             Axis::CoeffBias => AxisValue::Bias(bias),
             Axis::CoeffGroup => number(group),
+            Axis::CoeffRow => number(u32::from(row)),
             Axis::CoeffFactorGroup => number(factor_group),
             Axis::CoeffLocal => AxisValue::Codes(local),
             Axis::CoeffLocalBits => number(bits),

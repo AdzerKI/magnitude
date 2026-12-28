@@ -97,9 +97,10 @@ pub(crate) enum Coding {
     },
 }
 
-/// Direct coefficients: a stored scale (and bias) per group, or one
-/// floating scale code per group. `packet_group` is the logical values one
-/// physical packet carries (several independently scaled groups).
+/// Direct coefficients: a stored scale (and bias) per group; the one stored
+/// scale of a whole row, which each of its groups repeats; or one floating
+/// scale code per group. `packet_group` is the logical values one physical
+/// packet carries (several independently scaled groups).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scales {
     Stored {
@@ -107,10 +108,20 @@ pub(crate) enum Scales {
         bias: bool,
         packet_group: u32,
     },
+    Row {
+        dtype: DType,
+        packet_group: u32,
+    },
     BlockFloat {
         format: FloatCodeFormat,
         packet_group: u32,
     },
+}
+
+impl Scales {
+    fn has_bias(&self) -> bool {
+        matches!(self, Self::Stored { bias: true, .. })
+    }
 }
 
 impl Coding {
@@ -2133,6 +2144,22 @@ pub(crate) const REPRS: &[Repr] = &[
         },
         operands: &[OperandRecipe::Rounded],
     },
+    Repr {
+        name: "i8g64",
+        packing_axis: PackingAxisRule::Last,
+        group: 64,
+        coding: Coding::Direct {
+            codes: CodeStorage::Fields {
+                bits: 8,
+                interpretation: CodeInterpretation::TwosComplement,
+            },
+            scales: Scales::Row {
+                dtype: DType::F32,
+                packet_group: 64,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
     // GGUF NVFP4: E2M1 codes, one UE4M3 scale per 16, packets of 64 values
     // (the GGUF block).
     Repr {
@@ -2736,7 +2763,7 @@ impl CodeInterpretation {
 impl Repr {
     pub(crate) fn has_bias(&self) -> bool {
         match &self.coding {
-            Coding::Direct { scales, .. } => matches!(scales, Scales::Stored { bias: true, .. }),
+            Coding::Direct { scales, .. } => scales.has_bias(),
             Coding::Hierarchical { locals, .. } => locals.bias().is_some(),
         }
     }
@@ -3035,7 +3062,8 @@ pub struct Upper {
 }
 
 /// A decoder's codes and the coefficients that scale them: a stored scale
-/// (and bias) per `group` values; or per `group` a `bits`-bit local code
+/// (and bias) per `group` values, under `row` the same one for every group
+/// of a row; or per `group` a `bits`-bit local code
 /// read through `interpretation`, placed with the codes its placement
 /// admits (`LocalCodes`), under a factor (and minimum factor) per
 /// `factor_group` scaled by `2^exponent`.
@@ -3046,6 +3074,7 @@ pub enum CodingAxes {
         scale: ScaleEncoding,
         bias: bool,
         group: u32,
+        row: bool,
     },
     Hierarchical {
         factor: ScaleEncoding,
@@ -3264,15 +3293,16 @@ impl Repr {
         let (values, code_exponent, (low, high)) = codes(&self.coding.codes());
         let coding = match &self.coding {
             Coding::Direct { scales, .. } => {
-                let (scale, bias) = match scales {
-                    Scales::Stored { dtype, bias, .. } => (ScaleEncoding::of_dtype(*dtype), *bias),
-                    Scales::BlockFloat { format, .. } => (ScaleEncoding::of_code(*format), false),
+                let scale = match scales {
+                    Scales::Stored { dtype, .. } | Scales::Row { dtype, .. } => ScaleEncoding::of_dtype(*dtype),
+                    Scales::BlockFloat { format, .. } => ScaleEncoding::of_code(*format),
                 };
                 CodingAxes::Direct {
                     codes: values,
                     scale,
-                    bias,
+                    bias: scales.has_bias(),
                     group: self.group,
+                    row: matches!(scales, Scales::Row { .. }),
                 }
             }
             Coding::Hierarchical {
@@ -3349,7 +3379,9 @@ impl Repr {
         match &self.coding {
             Coding::Direct {
                 scales:
-                    Scales::Stored { packet_group, .. } | Scales::BlockFloat { packet_group, .. },
+                    Scales::Stored { packet_group, .. }
+                    | Scales::Row { packet_group, .. }
+                    | Scales::BlockFloat { packet_group, .. },
                 ..
             } => *packet_group,
             Coding::Hierarchical { factor_group, .. } => *factor_group,
@@ -3447,7 +3479,7 @@ impl Repr {
         }
         match &self.coding {
             Coding::Direct {
-                scales: Scales::Stored { dtype, bias, .. },
+                scales: scales @ (Scales::Stored { dtype, .. } | Scales::Row { dtype, .. }),
                 ..
             } => {
                 result.push((
@@ -3459,7 +3491,7 @@ impl Repr {
                         encoding: PlaneEncoding::Dense(*dtype),
                     },
                 ));
-                if *bias {
+                if scales.has_bias() {
                     result.push((
                         PlaneField::Bias,
                         Plane {
@@ -3665,12 +3697,12 @@ impl Repr {
         let mut bias_code = None;
         let (scale, bias, scale_factor, bias_factor, coefficient_code_max) = match &self.coding {
             Coding::Direct {
-                scales: Scales::Stored { bias, .. },
+                scales: scales @ (Scales::Stored { .. } | Scales::Row { .. }),
                 ..
             } => {
                 let scale = recipe.read(PlaneField::Scale, 0);
                 let scale = recipe.to_f32(scale);
-                let bias = if *bias {
+                let bias = if scales.has_bias() {
                     let bias = recipe.read(PlaneField::Bias, 0);
                     Some(recipe.to_f32(bias))
                 } else {
@@ -3838,7 +3870,7 @@ impl Repr {
         };
         match &self.coding {
             Coding::Direct {
-                scales: Scales::Stored { .. },
+                scales: Scales::Stored { .. } | Scales::Row { .. },
                 ..
             } => Some(Coefficient::Direct {
                 plane: find(if bias {

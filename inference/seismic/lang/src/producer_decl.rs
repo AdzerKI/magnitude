@@ -87,6 +87,7 @@ pub enum Axis {
     Coeff,
     CoeffBias,
     CoeffGroup,
+    CoeffRow,
     CoeffFactorGroup,
     CoeffLocal,
     CoeffLocalBits,
@@ -95,7 +96,7 @@ pub enum Axis {
 }
 
 impl Axis {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Codes,
         Self::CodeLowBits,
         Self::CodeHighBits,
@@ -103,6 +104,7 @@ impl Axis {
         Self::Coeff,
         Self::CoeffBias,
         Self::CoeffGroup,
+        Self::CoeffRow,
         Self::CoeffFactorGroup,
         Self::CoeffLocal,
         Self::CoeffLocalBits,
@@ -119,6 +121,7 @@ impl Axis {
             Self::Coeff => "COEFF",
             Self::CoeffBias => "COEFF_BIAS",
             Self::CoeffGroup => "COEFF_GROUP",
+            Self::CoeffRow => "COEFF_ROW",
             Self::CoeffFactorGroup => "COEFF_FACTOR_GROUP",
             Self::CoeffLocal => "COEFF_LOCAL",
             Self::CoeffLocalBits => "COEFF_LOCAL_BITS",

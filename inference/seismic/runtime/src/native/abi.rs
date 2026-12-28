@@ -1672,7 +1672,7 @@ fn render_representation(
             for (name, value) in [
                 ("logical group", u64::from(layout.logical_group)),
                 ("grid tile rows", u64::from(tile[0])),
-                ("grid tile columns", u64::from(tile[1])),
+                ("grid tile columns", registry::Grid::column_step(u64::from(tile[1]))),
             ] {
                 assert!(
                     value < 1 << 16,
@@ -1927,7 +1927,7 @@ impl Coded {
 /// The decode axes of a packed row-layout element, each defined as
 /// `<prefix>_<AXIS>` (`render_representation`), in the order of the axes
 /// tuple (`render_axes_tuple`).
-const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
+const CODING_AXES: [(&str, fn(&Coded) -> String); 33] = [
     (producers::Axis::CodeLowBits.name(), |c| c.axis(producers::Axis::CodeLowBits)),
     (producers::Axis::CodeHighBits.name(), |c| c.axis(producers::Axis::CodeHighBits)),
     (producers::Axis::Codes.name(), |c| c.axis(producers::Axis::Codes)),
@@ -1962,6 +1962,7 @@ const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
     (producers::Axis::CoeffBias.name(), |c| c.axis(producers::Axis::CoeffBias)),
     ("COEFF_BIAS_SIGN", |c| c.bias_sign.to_string()),
     (producers::Axis::CoeffGroup.name(), |c| c.axis(producers::Axis::CoeffGroup)),
+    (producers::Axis::CoeffRow.name(), |c| c.axis(producers::Axis::CoeffRow)),
     (producers::Axis::CoeffFactorGroup.name(), |c| c.axis(producers::Axis::CoeffFactorGroup)),
     ("COEFF_EXPONENT", |c| c.exponent.to_string()),
     (producers::Axis::CoeffLocalBits.name(), |c| c.axis(producers::Axis::CoeffLocalBits)),
@@ -2527,7 +2528,17 @@ mod tests {
                     ("COEFF", "SEISMIC_COEFF_DIRECT"),
                     ("COEFF_BIAS", "0"),
                     ("COEFF_GROUP", "32"),
+                    ("COEFF_ROW", "0"),
                     ("COEFF_LOCAL", "0"),
+                ][..],
+            ),
+            (
+                "i8g64@rows16",
+                &[
+                    ("CODES", "SEISMIC_CODES_TWOS"),
+                    ("COEFF_SCALE", "SEISMIC_SCALE_F32"),
+                    ("COEFF_GROUP", "64"),
+                    ("COEFF_ROW", "1"),
                 ][..],
             ),
             (

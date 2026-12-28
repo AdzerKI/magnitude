@@ -1776,10 +1776,12 @@ impl<'a> SourceRows<'a> {
 /// Whether executions of `packets` packets of a row of `layout`, from the
 /// row's first packet, each start on a scale of their own: under a grid the
 /// first packet of a tile's columns, which a program's row assumes
-/// ([`SourceRows`]); always for a source of one plane.
+/// ([`SourceRows`]), or any packet where the scale is the whole row's
+/// (`registry::Grid::column_step`); always for a source of one plane.
 pub fn starts_on_scales(layout: &ExternalPacketLayout, packets: usize) -> bool {
     layout.planes.is_none_or(|planes| {
-        (packets as u64 * u64::from(layout.logical_group)).is_multiple_of(u64::from(planes.tile[1]))
+        (packets as u64 * u64::from(layout.logical_group))
+            .is_multiple_of(registry::Grid::column_step(u64::from(planes.tile[1])))
     })
 }
 

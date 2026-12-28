@@ -76,14 +76,18 @@ fn f32_scales() -> Vec<(Vec<u8>, f32)> {
         .to_vec()
 }
 
-/// Every E4M3 code under each scale of `grid`'s kind (`e8m0_scales`,
+/// Every code of `encoding` under each scale of `grid`'s kind (`e8m0_scales`,
 /// `f32_scales`), as the planar source of `grid` stores them: a tile's rows
 /// of 256 values per scale, every row every code once, every tile of them
 /// under the scale. Its bytes (the codes, then the grid), its shape, and
-/// each value as the reference holds it: the code's value
-/// (`e4m3::value`) times the scale, one F32 product.
-fn grid_vectors(grid: seismic::Grid) -> (Vec<u8>, [u64; 2], Vec<f32>) {
+/// each value as the reference holds it: the code's value (`e4m3::value`,
+/// or an I8's own) times the scale, one F32 product.
+fn grid_vectors(encoding: magnitude_ggml::Encoding, grid: seismic::Grid) -> (Vec<u8>, [u64; 2], Vec<f32>) {
     const COLUMNS: u64 = 256;
+    let value = |code: u8| match encoding {
+        magnitude_ggml::Encoding::I8 => f32::from(code as i8),
+        _ => e4m3::value(code),
+    };
     let scales = match grid.scale {
         seismic::GridScale::E8m0 => e8m0_scales(),
         seismic::GridScale::F32 => f32_scales(),
@@ -93,9 +97,9 @@ fn grid_vectors(grid: seismic::Grid) -> (Vec<u8>, [u64; 2], Vec<f32>) {
     for (bytes, scale) in &scales {
         for _ in 0..tile_rows {
             codes.extend(0..=u8::MAX);
-            values.extend((0..=u8::MAX).map(|code| e4m3::value(code) * scale));
+            values.extend((0..=u8::MAX).map(|code| value(code) * scale));
         }
-        for _ in 0..COLUMNS / tile_columns {
+        for _ in 0..COLUMNS.div_ceil(tile_columns) {
             scale_bytes.extend_from_slice(bytes);
         }
     }
@@ -125,7 +129,7 @@ fn every_gguf_source_imports_as_the_reference_dequantizes() {
                 let shape = [reference.len() as u64 / width, width];
                 (bytes, shape, reference)
             }
-            [GgufScales::Grid(grid)] => grid_vectors(grid),
+            [scales @ GgufScales::Grid(grid)] => grid_vectors(encoding(scales).unwrap(), grid),
             _ => panic!("{} is no one encoding's source", source.name()),
         };
         let bits = |value: f32| if value.is_nan() { f32::NAN.to_bits() } else { value.to_bits() };

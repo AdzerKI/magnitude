@@ -1435,6 +1435,7 @@ fn pattern_source(representation: &str) -> Option<(Element, Vec<u8>)> {
         "mxfp8g32" => unit_packet(size, &[(0, &[0x38; 32]), (32, &[127])]),
         // A planar block: E4M3 codes 0x38 (value 1), then their F32 scale 1.0.
         "fp8g128" => unit_packet(size, &[(0, &[0x38; 128]), (128, &1.0f32.to_le_bytes())]),
+        "i8g64" => unit_packet(size, &[(0, &[1; 64]), (64, &1.0f32.to_le_bytes())]),
         // E2M1 code 2 (value 1) and four UE4M3 scales 0x38 (1.0).
         "nvfp4g16" => unit_packet(size, &[(0, &[0x38; 4]), (4, &[0x22; 32])]),
         // Grid point 0 (every magnitude 8), no signs, scale codes 0 (odd

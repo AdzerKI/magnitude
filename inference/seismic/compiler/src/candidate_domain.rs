@@ -1281,7 +1281,7 @@ mod candidate_domain_tests {
         }
         assert_eq!(
             refused,
-            ["gguf_f8_e4m3_e8m0_1x32", "gguf_f8_e4m3_e8m0_32x32", "gguf_f8_e4m3_f32_128x128"].into(),
+            ["gguf_f8_e4m3_e8m0_1x32", "gguf_f8_e4m3_e8m0_32x32", "gguf_f8_e4m3_f32_128x128", "gguf_i8_f32_row"].into(),
         );
     }
 

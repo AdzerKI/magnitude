@@ -321,6 +321,7 @@ impl Format {
                     }
                 }
             }
+            Encoding::I8 => block[..4].copy_from_slice(&(factor / 127.0).to_le_bytes()),
             other => panic!("{other:?}: no GGUF block fixture"),
         }
         block

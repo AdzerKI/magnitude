@@ -6027,13 +6027,7 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
 }
 
 template <class W> __host__ __device__ constexpr bool s8_weight_row() {
-    if constexpr (Same<W, NoWeight>::value)
-        return true;
-    else if constexpr (W::DENSE)
-        return false;
-    else
-        return W::GROUP == 32 && !W::BIAS && !W::HAS_RESIDUAL && !staged_multiplier<W, true>() &&
-               W::CHUNKS * W::CHUNK_BYTES == 1024;
+    return Same<W, NoWeight>::value || packets::RowScaledOf<W>::value;
 }
 
 template <class Shape, bool ENTRIES, bool PAIR, class WA, class WB>

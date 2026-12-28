@@ -327,7 +327,8 @@ void seismic_split(uint value, uint64_t extent, out uint64_t quotient, out uint6
 
 // `value` = `quotient` × `divisor` + `remainder`, with 0 ≤ `remainder` <
 // `divisor`, for 1 ≤ `divisor` < 2^16: long division of the high word and two
-// 16-bit digits, each partial remainder shifted by 16 staying below 2^32.
+// 16-bit digits, each partial remainder shifted by 16 staying below 2^32. A
+// `value` below 2^32 leaves remainders below 2^16 under any `divisor` ≥ 1.
 void seismic_divide(uint64_t value, uint divisor, out uint64_t quotient, out uint remainder) {
     const uint high = uint(value >> 32), low = uint(value);
     const uint q2 = high / divisor;
@@ -346,7 +347,8 @@ void seismic_divide(uint64_t value, uint divisor, out uint64_t quotient, out uin
 #define REQUIRE_DIVISOR_BELOW_2_16(NAME, value) \
     const int NAME[(uint64_t(value) >= 1ul && uint64_t(value) < 65536ul) ? 1 : -1] = int[1](0)
 
-// `value` / `divisor` (1 ≤ `divisor` < 2^16), as `seismic_divide`.
+// `value` / `divisor` (1 ≤ `divisor` < 2^16, or any under a `value` below 2^32), as
+// `seismic_divide`.
 uint64_t seismic_quotient(uint64_t value, uint divisor) {
     uint64_t quotient;
     uint remainder;

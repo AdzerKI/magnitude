@@ -1691,16 +1691,16 @@ template <bool ENTRIES> __device__ __forceinline__ u32 s8_real_offset(u32 v) {
 }
 
 // Quantize one 256-column block already rotated into per-warp shared memory
-// `warp_vals[0..256)` (lanes 0..7 quantize one 32-value group each).
+// `warp_vals[0..256)` (lanes 0..7 quantize one 32-value group each), `peak`
+// the row's under one scale a row (GROUP64 2, `rotated_row_peak`), else 0.
 template <bool ENTRIES, unsigned GROUP64>
 __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals, u32 lane, u32 m, u64 K, u64 blk,
-                                                         u8 *q_row, float2 *groups) {
-    static_assert(GROUP64 != 2u, "rotated rows are quantized a block at a time, before the row's peak is known");
+                                                         u8 *q_row, float2 *groups, float peak) {
     if (lane < 8u) {
         const u64 group = (blk >> 5u) + lane;
         const float *src = warp_vals + lane * 32u;
         float values[32];
-        float maximum = 0.0f;
+        float maximum = peak;
 #pragma unroll
         for (int j = 0; j < 32; ++j) {
             values[j] = src[j];
@@ -1729,11 +1729,22 @@ __device__ __forceinline__ void stage_s8_block_from_smem(const float *warp_vals,
     }
 }
 
+__device__ __forceinline__ float block_peak(float peak) {
+    __shared__ float peaks[32];
+    const u32 warps = blockDim.x >> 5u;
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1)
+        peak = packets::peak_with(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+    if ((threadIdx.x & 31u) == 0u)
+        peaks[threadIdx.x >> 5u] = peak;
+    __syncthreads();
+    for (u32 w = 0; w < warps; ++w)
+        peak = packets::peak_with(peak, peaks[w]);
+    return peak;
+}
+
 template <class Pro>
 __device__ __forceinline__ float row_peak(const Pro &pro, const float *factors, u32 m, u64 K) {
-    __shared__ float peaks[32];
-    const u32 warp = threadIdx.x >> 5u;
-    const u32 warps = blockDim.x >> 5u;
     const bool vec4 = pro_can_vec4(pro, m);
     float peak = 0.0f;
     for (u64 k = (u64)threadIdx.x * 4ull; k < K; k += (u64)blockDim.x * 4ull) {
@@ -1749,15 +1760,27 @@ __device__ __forceinline__ float row_peak(const Pro &pro, const float *factors, 
         for (int j = 0; j < 4; ++j)
             peak = packets::peak_with(peak, v[j]);
     }
+    return block_peak(peak);
+}
+
+template <int RHT_MODE, class Pro>
+__device__ __forceinline__ float rotated_row_peak(const Pro &pro, const float *factors, u32 m, u64 K) {
+    const u32 lane = threadIdx.x & 31u;
+    const u32 warps = blockDim.x >> 5u;
+    const bool vec4 = pro_can_vec4(pro, m);
+    float peak = 0.0f;
+    for (u64 blk = (u64)(threadIdx.x >> 5u) * 256ull; blk < K; blk += (u64)warps * 256ull) {
+        const u64 col = blk + (u64)lane * 8ull;
+        float lo4[4], hi4[4];
+        pro_load4(pro, vec4, factors, m, col, lo4);
+        pro_load4(pro, vec4, factors, m, col + 4ull, hi4);
+        float v[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+        rht::fwht_256_warp_mode<RHT_MODE>(v, lane);
 #pragma unroll
-    for (int step = 16; step > 0; step >>= 1)
-        peak = packets::peak_with(peak, __shfl_xor_sync(0xffffffffu, peak, step));
-    if ((threadIdx.x & 31u) == 0u)
-        peaks[warp] = peak;
-    __syncthreads();
-    for (u32 w = 0; w < warps; ++w)
-        peak = packets::peak_with(peak, peaks[w]);
-    return peak;
+        for (int j = 0; j < 8; ++j)
+            peak = packets::peak_with(peak, Act::round(v[j]));
+    }
+    return block_peak(peak);
 }
 
 // Staging launch of the INT8 candidate, one block per row m: the prologue's
@@ -1778,6 +1801,9 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
         const u32 warps = blockDim.x >> 5u;
         const bool vec4 = pro_can_vec4(pro, m);
         u8 *const q_row = advance_row_bytes(q, (u64)m * K);
+        float peak = 0.0f;
+        if constexpr (GROUP64 == 2u)
+            peak = rotated_row_peak<RHT_MODE>(pro, factors, m, K);
         for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
             const u64 col = blk + (u64)lane * 8ull;
             float lo4[4], hi4[4];
@@ -1789,7 +1815,7 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
             for (int j = 0; j < 8; ++j)
                 rht_smem[warp][lane * 8u + j] = Act::round(v[j]);
             __syncwarp();
-            stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups);
+            stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups, peak);
             __syncwarp();
         }
         return;
@@ -1923,6 +1949,9 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
         const u32 warp = threadIdx.x >> 5u;
         const u32 lane = threadIdx.x & 31u;
         const u32 warps = blockDim.x >> 5u;
+        float peak = 0.0f;
+        if constexpr (GROUP64 == 2u)
+            peak = rotated_row_peak<RHT_MODE>(pro, factors, m, K);
         for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
             const u64 col = blk + (u64)lane * 8ull;
             float lo4[4], hi4[4];
@@ -1938,7 +1967,7 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
             for (int j = 0; j < 8; ++j)
                 rht_smem[warp][lane * 8u + j] = Act::round(v[j]);
             __syncwarp();
-            stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups);
+            stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups, peak);
             __syncwarp();
         }
         return;
@@ -2020,6 +2049,9 @@ __device__ __forceinline__ void stage_row_s8_and_dual_act(const Pro &pro, u32 m,
     const u32 lane = threadIdx.x & 31u;
     const u32 warps = blockDim.x >> 5u;
     const bool vec4 = pro_can_vec4(pro, m);
+    float peak = 0.0f;
+    if constexpr (GROUP64 == 2u)
+        peak = rotated_row_peak<RHT_MODE>(pro, factors, m, K);
     for (u64 blk = (u64)warp * 256ull; blk < K; blk += (u64)warps * 256ull) {
         const u64 col = blk + (u64)lane * 8ull;
         float lo4[4], hi4[4];
@@ -2039,7 +2071,7 @@ __device__ __forceinline__ void stage_row_s8_and_dual_act(const Pro &pro, u32 m,
         for (int j = 0; j < 8; ++j)
             rht_smem[warp][lane * 8u + j] = Act::round(v[j]);
         __syncwarp();
-        stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups);
+        stage_s8_block_from_smem<ENTRIES, GROUP64>(rht_smem[warp], lane, m, K, blk, q_row, groups, peak);
         __syncwarp();
     }
 }
