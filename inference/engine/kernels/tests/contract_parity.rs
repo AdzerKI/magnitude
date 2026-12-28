@@ -2397,7 +2397,7 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
         ("T", 64),
     ];
 
-    // SM120/SM121 (fp4_mma=1): routed_experts [nvfp4g16@mma16] defaults to INT8=0, OPERAND=0.
+    // SM120/SM121 (fp4_mma=1): routed_experts [nvfp4g16@mma16] defaults to INT8=0, OPERAND=2.
     let nvfp4_elems = [("A", bf16), ("EGW", nvfp4), ("EUW", nvfp4), ("EDW", nvfp4)];
     let sm120_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(
         BackendName::Cuda,
@@ -2407,7 +2407,7 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
     )
     .expect("SM120 nvfp4g16 defaults");
     assert_eq!(param_of(&sm120_nvfp4, "INT8"), Some(0), "SM120 nvfp4g16 must default INT8=0");
-    assert_eq!(param_of(&sm120_nvfp4, "OPERAND"), Some(0), "SM120 nvfp4g16 must default OPERAND=0");
+    assert_eq!(param_of(&sm120_nvfp4, "OPERAND"), Some(2), "SM120 nvfp4g16 must default to two FP4 terms");
 
     // INT8=1 remains admitted in the search space (not pruned).
     let imp = seismic::generated::native_implementation_at::<magnitude_kernels::routed_experts::Entry>(
@@ -2426,18 +2426,34 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
     let int8_on = on_sm120
         .default_specialization(&statics)
         .expect("default spec")
-        .with_param("INT8", 1);
+        .with_param("INT8", 1)
+        .with_param("OPERAND", 0);
     assert!(
         on_sm120.admits(&int8_on).is_ok(),
         "INT8=1 must remain admitted in the search space for nvfp4g16"
     );
-    let fp4_terms = |device: &OverrideDevice| {
-        let on_device = imp.at_device(device);
-        let spec = on_device.default_specialization(&statics).expect("default spec");
-        on_device.admits(&spec.with_param("INT8", 0).with_param("OPERAND", 2)).is_ok()
-    };
-    assert!(fp4_terms(&sm120), "SM120 must admit two FP4 terms for nvfp4g16");
-    assert!(!fp4_terms(&sm89), "SM89 has no FP4 tensor operations");
+    let on_sm89 = imp.at_device(&sm89);
+    let fp4_terms_on_sm89 = on_sm89
+        .default_specialization(&statics)
+        .expect("default spec")
+        .with_param("INT8", 0)
+        .with_param("OPERAND", 2);
+    assert!(on_sm89.admits(&fp4_terms_on_sm89).is_err(), "SM89 has no FP4 tensor operations");
+
+    let nvfp4a4 = Element::stored("nvfp4g16a4", seismic::Layout::Mma16).unwrap();
+    let nvfp4a4_elems = [("A", bf16), ("EGW", nvfp4a4), ("EUW", nvfp4a4), ("EDW", nvfp4a4)];
+    for (elements, operand) in [(&nvfp4_elems, 0), (&nvfp4a4_elems, 1)] {
+        let reference = seismic::generated::native_implementation_at::<magnitude_kernels::routed_experts::Entry>(
+            BackendName::Cuda,
+            elements,
+        )
+        .expect("bundle decodes")
+        .expect("CUDA implementation present")
+        .at_device(&sm120)
+        .reference_specialization(&statics)
+        .expect("reference spec");
+        assert_eq!(reference.param("OPERAND"), Some(operand), "SM120 validates {elements:?} at OPERAND={operand}");
+    }
 
     // SM86/SM89 (fp4_mma=0): routed_experts [nvfp4g16@mma16] keeps INT8=1 default.
     let sm89_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(
