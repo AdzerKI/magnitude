@@ -366,6 +366,11 @@ synthesize a fake `enable_thinking: false` `[THINK][/THINK]` prefill or mutate t
 when `enable_thinking` is false, while older Ministral 3 templates (`!is_v15`) keep their existing
 behavior.
 
+Patch 0063 makes a Gemma 4 reply constrained by a JSON schema or a required call start directly after
+the thought its generation prompt closes. Patch 0057 matched the closed prefix as the start of the
+reply and left the optional thought after it, so with `enable_thinking: false` the grammar admitted a
+second, unconstrained thought. The parser and the grammar now read none there.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
