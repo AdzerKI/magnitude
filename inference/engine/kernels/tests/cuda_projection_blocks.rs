@@ -383,6 +383,7 @@ fn attention_output_projection(
     q: usize,
     w: usize,
     os: usize,
+    (sn, inject): (usize, usize),
 ) -> Mapped<attention_output::Entry, impl Fn(&Device, Mapping) -> NativeSpecialization> {
     Mapped::new(
         attention_output::native_entry_with(attention_output::Elements {
@@ -399,8 +400,8 @@ fn attention_output_projection(
                 &entry,
                 statics_specialization(&[
                     ("D", d),
-                    ("SN", 1),
-                    ("IN", 0),
+                    ("SN", sn),
+                    ("IN", inject),
                     ("Q", q),
                     ("W", w),
                     ("OS", os),
@@ -417,7 +418,7 @@ fn attention_output_matches_host_model(format: Format) {
     let mut rng = Rng(59);
     let (d, q, w) = (272usize, 4usize, 128usize);
     let output = weight(&device, format, d, q * w, &mut rng);
-    let projection = attention_output_projection(format.resident(), d, q, w, 0);
+    let projection = attention_output_projection(format.resident(), d, q, w, 0, (1, 0));
     for m in ROWS {
         let gated_values: Vec<f32> = (0..m * q * w)
             .map(|_| bf16_round(rng.uniform(-1.0, 1.0)))
@@ -456,6 +457,78 @@ fn attention_output_matches_host_model(format: Format) {
                 &expected,
                 &tolerance,
             );
+        }
+    }
+}
+
+#[test]
+fn cuda_attention_output_joins_every_stream_bit_exactly() {
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(73);
+    let (q, w, streams) = (4usize, 128usize, 4usize);
+    let none = f32_tensor(&device, &[0], &[]);
+    let rht = i32_tensor(&device, &[0, 0], &[]);
+    for (d, format) in [(270usize, None), (272, Some(Format::Q8)), (272, Some(Format::Q4K))] {
+        let (output, element) = match format {
+            Some(format) => (weight(&device, format, d, q * w, &mut rng), format.resident()),
+            None => (dense_weight(&device, d, q * w, &mut rng), Element::bf16()),
+        };
+        let plain = attention_output_projection(element, d, q, w, 0, (1, 0));
+        for inject_width in [streams, streams + streams * streams] {
+            let scattered = attention_output_projection(element, d, q, w, 0, (streams, inject_width));
+            for m in ROWS {
+                let gated_values: Vec<f32> = (0..m * q * w).map(|_| bf16_round(rng.uniform(-1.0, 1.0))).collect();
+                let hidden_values: Vec<f32> = (0..m * streams * d).map(|_| rng.uniform(-2.0, 2.0)).collect();
+                let inject_values: Vec<f32> = (0..m * inject_width).map(|_| rng.uniform(0.1, 1.5)).collect();
+                let gated = bf16_tensor(&device, &[m as u64, q as u64, w as u64], &gated_values);
+                let zeros = f32_tensor(&device, &[m as u64, d as u64], &vec![0.0; m * d]);
+                let hidden = f32_tensor(&device, &[m as u64, (streams * d) as u64], &hidden_values);
+                let inject = f32_tensor(&device, &[m as u64, inject_width as u64], &inject_values);
+                let absent = no_inject(&device, m as u64);
+                let args = |hidden, inject| attention_output::Args {
+                    hidden,
+                    inject,
+                    gated: &gated,
+                    output_weight: &output.tensor,
+                    unrounded: 0,
+                    output_scale: &none,
+                    output_bound: &none,
+                    rht: &rht,
+                };
+                let admits = |mapping| plain.admits(&device, mapping) && scattered.admits(&device, mapping);
+                for mapping in mappings("attention_output streams", m, admits) {
+                    let projected = plain
+                        .kernel(&device, mapping)
+                        .call(&charges, args(&zeros, &absent))
+                        .unwrap()
+                        .value;
+                    let projected = read_f32(&projected);
+                    let joined = scattered
+                        .kernel(&device, mapping)
+                        .call(&charges, args(&hidden, &inject))
+                        .unwrap()
+                        .value;
+                    for (at, actual) in read_f32(&joined).into_iter().enumerate() {
+                        let (row, stream, column) = (at / (streams * d), at / d % streams, at % d);
+                        let own = &inject_values[row * inject_width..(row + 1) * inject_width];
+                        let from = |stream: usize| hidden_values[(row * streams + stream) * d + column];
+                        let residual = if inject_width == streams {
+                            from(stream)
+                        } else {
+                            (0..streams).fold(0.0f32, |sum, source| {
+                                sum + own[streams + source * streams + stream] * from(source)
+                            })
+                        };
+                        let expected = residual + projected[row * d + column] * own[stream];
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{element:?} IN={inject_width} M={m} {mapping:?} row {row} stream {stream} column {column}: {actual} against {expected}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -517,7 +590,7 @@ fn cuda_scaled_projections_match_host_model() {
                 ]))
             },
         );
-        let output_projection = attention_output_projection(format.resident(), d, heads, width, 1);
+        let output_projection = attention_output_projection(format.resident(), d, heads, width, 1, (1, 0));
         for m in ROWS {
             let hidden_values: Vec<f32> = (0..m * d).map(|_| rng.uniform(-3.0, 3.0)).collect();
             let norm_values: Vec<f32> = (0..d).map(|_| rng.uniform(0.25, 1.25)).collect();
