@@ -65,9 +65,10 @@ constexpr int WARPS = SEISMIC_TUNE_WARPS;
 constexpr int COLUMNS = ATTENTION_COLUMNS;
 constexpr int MMA_THREADS = WARPS * COLUMNS * 32;
 // K/V operand stages in flight: the entry's ATTENTION_STAGES (2 for prefill;
-// decode, with few blocks per SM, tunes deeper pipelines).
+// decode, with few blocks per SM, tunes deeper pipelines; 1 only where the MMA
+// warps decode affine history from a code stage).
 constexpr int STAGES = ATTENTION_STAGES;
-static_assert(STAGES >= 2 && 1 + 2 * STAGES < 16, "stages fit the named barriers");
+static_assert(STAGES >= 1 && 1 + 2 * STAGES < 16, "stages fit the named barriers");
 // The entry's ATTENTION_Q_REGISTERS: the query fragments stay in registers
 // (heads up to 256 columns), so the query tile's shared memory is free for the
 // K/V stages and blocks of more warps fit.
@@ -1033,6 +1034,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     // and the query tile share the region.
     constexpr int Q_BYTES = ROWS * W * 2;
     constexpr int STAGE_BYTES = KEYS * (PIECE + (SHARED_KV ? 0 : WINDOW)) * 2;
+    static_assert(STAGES > 1 || INLINE, "one operand stage takes the MMA warps' own code stage");
     // Inline decoding adds STAGES code stages after the operand stages.
     // Split scores decode inline from a single code stage: a unit's codes
     // are copied once the previous unit's are decoded, while its products run.
@@ -2199,7 +2201,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
         {
             // A history unit goes to its operand stage, or with inline
             // decoding as codes to its code stage.
-            auto issue = [&](const Step &step, int tile_piece, int buffer) {
+            auto issue_history = [&](const Step &step, int tile_piece, int buffer) {
                 const int held = history_rows(step);
                 if (held > 0) {
                     bool straddle = false;
@@ -2241,16 +2243,23 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                         }
                     }
                 }
+            };
+            auto issue_operands = [&](const Step &step, int tile_piece, int buffer) {
+                const int held = history_rows(step);
                 if (is_picks(step)) {
                     stage_picked(step, buffer, tile_piece, column0);
                 } else if (held < KEYS) {
                     stage_fresh_at(step, held, buffer, tile_piece, column0, threadIdx.x, MMA_THREADS);
                 }
             };
+            auto issue = [&](const Step &step, int tile_piece, int buffer) {
+                issue_history(step, tile_piece, buffer);
+                if constexpr (STAGES > 1) issue_operands(step, tile_piece, buffer);
+            };
             Step fetch = first_step();
             int fetch_piece = 0;
 #ifdef ATTENTION_AFFINE_HISTORY
-            if constexpr (INLINE && SPLIT_SCORES) {
+            if constexpr (INLINE && CODE_STAGES == 1) {
                 // One code stage: unit i's codes land, are decoded into operand
                 // stage i % STAGES, and unit i + 1's copy is issued into the
                 // freed code stage before unit i's products. The block barrier
@@ -2266,8 +2275,15 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     __syncthreads();
                     const int held = history_rows(current);
                     if (held > 0) {
-                        Affine::decode_codes(code_tile(0), k_tile(i % STAGES), v_tile(i % STAGES), true, held,
-                                     threadIdx.x, MMA_THREADS);
+                        Affine::decode_codes(code_tile(0), k_tile(i % STAGES), v_tile(i % STAGES),
+                                     piece + 1 == PIECES, held, threadIdx.x, MMA_THREADS);
+                    }
+                    if constexpr (STAGES == 1) {
+                        if (held < KEYS) {
+                            issue_operands(current, piece, 0);
+                            seismic_cp_async_commit();
+                            seismic_cp_async_wait<0>();
+                        }
                     }
                     __syncthreads();
                     if (i + 1 < units) {

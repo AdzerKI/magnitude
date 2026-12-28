@@ -841,6 +841,9 @@ fn prefill_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'stati
                 (4, 1, 3, 1, 0, 0),
                 (2, 256, 2, 2, 0, 0),
                 (8, 256, 2, 1, 0, 0),
+                (4, 1, 1, 1, 1, 0),
+                (4, 256, 1, 1, 1, 0),
+                (8, 1, 1, 1, 1, 0),
             ],
         }
         .into_iter()
@@ -882,6 +885,7 @@ fn prefill_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'stati
             w.min(256 * columns) % (16 * columns) == 0
                 && (qreg == 0 || w <= 256 || columns >= 2)
                 && (producers > 0 || (128..=256).contains(&w) || w == 512)
+                && (stages >= 2 || (producers == 0 && qreg == 1 && w <= 256))
                 && region <= 98304
         })
         .map(|(warps, split, stages, columns, qreg, producers)| {
