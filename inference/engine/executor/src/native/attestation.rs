@@ -289,6 +289,7 @@ pub(crate) struct AttestedSharedHead {
     pub features: NativeKernel<readout_features_rows::Entry>,
     pub projection: ProjectionKernels,
     pub clustered: Option<ClusteredReadoutKernels>,
+    pub shortlist: Option<super::ShortlistReadoutKernels>,
     pub chain: super::RangedKernels<project_rows::Entry>,
     pub shape: NativeKernel<shape_rows::Entry>,
     pub sample: NativeKernel<sample_rows::Entry>,
@@ -1279,6 +1280,15 @@ impl AttestedPrograms {
                             .clustered
                             .clone()
                             .ok_or_else(|| missing("clustered_readout", "shared head"))
+                    })
+                    .transpose()?,
+                shortlist: plan
+                    .shortlist
+                    .map(|_| {
+                        handles
+                            .shortlist
+                            .clone()
+                            .ok_or_else(|| missing("shortlist_readout", "shared head"))
                     })
                     .transpose()?,
                 chain: handles
