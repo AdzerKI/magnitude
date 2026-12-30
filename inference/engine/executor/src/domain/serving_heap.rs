@@ -2671,6 +2671,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         let (mut gs_val, gs_hi) = marginal_for(releasable_gs, releasable_gs, true, bank_uses)?;
                         let (mut prefix_val, prefix_hi) = marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses)?;
                         if releasable_gs > 0 {
+                            let host_slots = host_beside(plan, gs_hi);
                             let at_gs = self.decode_step_seconds(&plan.held_slots_runtime(gs_hi, host_slots))?;
                             tracing::info!(
                                 current,
