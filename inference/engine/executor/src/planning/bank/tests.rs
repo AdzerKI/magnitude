@@ -311,6 +311,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         ceiling: slots,
         resident: false,
         host_slots: 0,
+        host_admitted: 0,
         host_cap: None,
         decode_stage_cap: None,
         places: 1,
@@ -607,7 +608,19 @@ fn a_host_tier_grows_toward_every_expert_within_its_room() {
     let mut plan = beside(without.clone(), HostTier::Linked);
     plan.ceiling = plan.max_slots();
     let sat = plan.host_saturation_at(26);
-    assert_eq!(sat, 256, "partial tiered bank host saturation covers all 256 experts for tier_complete()");
+    let covers = |slots: u64, device: u64| {
+        (0..plan.groups().len()).all(|group| {
+            let experts = plan.member_experts(group).sum::<u64>();
+            let held = plan.records_at(group, device).saturating_sub(plan.transient_records(group, device));
+            let host = plan.host_records(group, slots) - plan.host_lent(group);
+            host == experts || host > experts - held + plan.group_tier_reserve()
+        })
+    };
+    let least = |slots: u64, device: u64| covers(slots, device) && !covers(slots - 1, device);
+    assert!((230..=256).contains(&sat) && least(sat, 26), "{sat} host slots, the least to hold every expert 26 device slots lack");
+    let near = plan.max_slots() - 1;
+    let few = plan.host_saturation_at(near);
+    assert!(few < sat && least(few, near), "{few} host slots, the least to hold the one expert a layer lacks");
     let all = u64::MAX;
     let counts = plan.counts().unwrap();
     assert_eq!(counts.host_growth(0, 26, all), Some(sat), "every non-VRAM expert");
@@ -1525,7 +1538,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
     // needs file misses and must keep decode_dma enabled.
     let mut vk_uncapped_partial_host = vk_slow_sdma.clone();
     vk_uncapped_partial_host.host_cap = None;
-    vk_uncapped_partial_host.host_slots = 0;
+    vk_uncapped_partial_host.host_admitted = 0;
     assert!(
         vk_uncapped_partial_host.decode_dma(seismic::BackendName::Vulkan),
         "uncapped partial host (host_cap=None, host_slots=0) must keep decode_dma enabled"
@@ -1536,7 +1549,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
     // shrink down to `floor()`.
     let mut vk_shrink_exposed = vk_slow_sdma.clone();
     vk_shrink_exposed.host_cap = None;
-    vk_shrink_exposed.host_slots = required_at_floor - 1;
+    vk_shrink_exposed.host_admitted = required_at_floor - 1;
     assert!(
         vk_shrink_exposed.decode_dma(seismic::BackendName::Vulkan),
         "host_slots below host_saturation_at(floor()) must keep decode_dma enabled for runtime shrink"
@@ -1544,7 +1557,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
 
     // Full host coverage through `floor()` with `2 * sm_pull <= h2d` disables
     // boundary-parked Vulkan decode_dma while keeping CUDA enabled.
-    vk_slow_sdma.host_slots = required_at_floor;
+    vk_slow_sdma.host_admitted = required_at_floor;
     assert!(
         !vk_slow_sdma.decode_dma(seismic::BackendName::Vulkan),
         "boundary-parked Vulkan must skip decode_dma when 2 * sm_pull <= h2d and host covers all through floor"
@@ -1919,6 +1932,7 @@ fn vram_stage_admitted_for_elastic_streamed_and_omitted_for_whole_resident() {
     let max_slots = elastic.max_slots();
     elastic.ceiling = max_slots;
     elastic.host_slots = elastic.widest().get();
+    elastic.host_admitted = elastic.host_slots;
     elastic.resident = false;
     assert!(elastic.may_hold_homes(), "setup: ceiling == max_slots makes may_hold_homes() true");
     assert!(!elastic.whole(), "setup: partial slots < max_slots");
@@ -2660,9 +2674,7 @@ fn unified_marginal_residency_matches_optimal_2d_split_on_rtx5090_and_m5_pro() {
 
 /// `whole -> partial -> whole` resize transitions and GPU-pressure shrink
 /// safety on a multi-group discrete bank with disjoint host-tier sizing:
-/// - Opening whole sets `host_reference_slots() == 0` so the host tier has
-///   full range if the bank later shrinks to partial, while `host_saturation_at(max)`
-///   is `0` (so `host_growth` returns `None` while whole).
+/// - `host_saturation_at(max)` is `0` (so `host_growth` returns `None` while whole).
 /// - Shrinking GPU under pressure (`mid -> floor`) never changes
 ///   `counts.host_charge(current_host)` (no synchronous host growth required!).
 /// - Regrowing GPU back to `whole` drops `host_saturation_at(max)` back to `0`.
@@ -2674,7 +2686,6 @@ fn whole_partial_whole_disjoint_host_tier_resize_and_shrink_safety() {
     plan.ceiling = max;
     plan.resident = true;
     assert!(plan.whole());
-    assert_eq!(plan.host_reference_slots(), 0);
     assert_eq!(plan.host_saturation_at(max), 0);
 
     let counts = plan.counts().unwrap();
