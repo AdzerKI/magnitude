@@ -2691,6 +2691,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
                         let (mut gs_val, gs_hi) = marginal_for(releasable_gs, releasable_gs, true, bank_uses)?;
                         let (mut prefix_val, prefix_hi) = marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses)?;
+                        if releasable_gs > 0 {
+                            let at_gs = self.decode_step_seconds(&plan.held_slots_runtime(gs_hi, host_slots))?;
+                            tracing::info!(
+                                current,
+                                lo_slots,
+                                gs_hi,
+                                prefix_hi,
+                                whole = plan.whole_at(gs_hi),
+                                host_slots,
+                                at_lo,
+                                at_gs,
+                                gs_spb = gs_val.seconds_per_byte(),
+                                prefix_spb = prefix_val.seconds_per_byte(),
+                                bank_uses,
+                                prefix_bank_uses,
+                                prompt_groups = served_snapshot.prompt_groups,
+                                releasable_gs,
+                                prefix_total,
+                                base_room,
+                                "bank growth priced"
+                            );
+                        }
                         // Non-convex `Streamed -> Resident` cliff coalition: when
                         // the bank's ceiling reaches `RunStage::Resident`
                         // (`plan.whole_at(plan.ceiling)`) and both `GraphSlots` and
