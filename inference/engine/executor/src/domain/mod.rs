@@ -5149,13 +5149,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_host_admitted(&mut self, slots: u64) {
-        Rc::get_mut(&mut self.execution)
-            .expect("test domain holds unique execution plan")
-            .set_test_host_admitted(slots);
-    }
-
-    #[cfg(test)]
     pub(super) fn set_test_prefill_idle_class_bytes(&mut self, bytes: u64) {
         Rc::get_mut(&mut self.execution)
             .expect("test domain holds unique execution plan")

@@ -2220,10 +2220,6 @@ impl FakeBank {
         self.all_whole.store(whole, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn set_host_slots(&self, slots: u64) {
-        self.host.store(slots, std::sync::atomic::Ordering::Release);
-    }
-
     pub fn set_host_covers_floor(&self, covers: bool) {
         self.host_covers_floor.store(covers, std::sync::atomic::Ordering::Release);
     }

@@ -2293,12 +2293,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .expert_measures()
                 .and_then(|measures| measures.read.measured().copied());
             let max_launch_rows = self.execution.policy().limits().max_launch_rows as u64;
-            let host_beside = |plan: &crate::planning::ExpertBankPlan, slots: u64| -> u64 {
-                plan.host_ceiling_at(slots)
-                    .map_or(0, |lacked| lacked.min(plan.host_admitted).max(bank.host_slots()))
-            };
             let eviction_ssd_seconds =
-                |plan: &crate::planning::ExpertBankPlan, lo_slots: u64, hi_slots: u64| -> f64 {
+                |plan: &crate::planning::ExpertBankPlan, lo_slots: u64, hi_slots: u64, host_slots: u64| -> f64 {
                     if plan.whole_at(lo_slots) || hi_slots <= lo_slots {
                         return 0.0;
                     }
@@ -2306,8 +2302,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         return 0.0;
                     };
                     let max_slots = plan.max_slots();
-                    let on_disk = |slots: u64| max_slots.saturating_sub(slots.saturating_add(host_beside(plan, slots)));
-                    let (before_ssd, after_ssd) = (on_disk(hi_slots), on_disk(lo_slots));
+                    let before_ssd = max_slots.saturating_sub(hi_slots.saturating_add(host_slots));
+                    let after_ssd = max_slots.saturating_sub(lo_slots.saturating_add(host_slots));
                     let added_ssd_slots = after_ssd.saturating_sub(before_ssd);
                     if added_ssd_slots == 0 {
                         return 0.0;
@@ -2335,7 +2331,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
                 if let Some(held) = self.held_slots()? {
                     let floor_held = match self.expert_bank_plan() {
-                        Some(plan) => plan.held_slots_runtime(plan.floor(), host_beside(plan, plan.floor())),
+                        Some(plan) => plan.held_slots_runtime(plan.floor(), bank.host_slots()),
                         None => {
                             let floor = usize::try_from(bank.residency()?.floor)
                                 .expect("invariant violated: a bank's floor exceeds the host's");
@@ -2376,15 +2372,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 )
                                 .unwrap_or_else(|never| match never {});
                                 let evict_bytes = std::num::NonZeroU64::new(cur_charge.saturating_sub(charge(below)))?;
-                                let below_held = plan.held_slots_runtime(below, host_beside(plan, below));
-                                Some((below, below_held, at_held, evict_bytes))
+                                let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                                let below_held = plan.held_slots_runtime(below, host_slots);
+                                Some((below, host_slots, below_held, at_held, evict_bytes))
                             })
-                            .map(|(below, below_held, at_held, evict_bytes)| -> Result<_, DomainError> {
+                            .map(|(below, host_slots, below_held, at_held, evict_bytes)| -> Result<_, DomainError> {
                                 let at_below = self
                                     .decode_step_seconds(&below_held)?
                                     .expect("cached decode_price is available");
                                 let evict_saved = (at_below - at_held).max(0.0);
-                                Ok(Some((below, evict_saved, evict_bytes)))
+                                Ok(Some((below, host_slots, evict_saved, evict_bytes)))
                             })
                             .transpose()?
                             .flatten();
@@ -2403,16 +2400,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             // `reclaim_over_bank_ceiling` drop cold/unhit
                             // prefixes before breaking whole residency.
                             let current = bank.slots();
+                            let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
                             let defense_uses = bank_uses.max(prior.decode_steps()).max(1);
-                            let whole_ssd = eviction_ssd_seconds(plan, plan.floor(), current);
+                            let whole_ssd = eviction_ssd_seconds(plan, plan.floor(), current, host_slots);
                             let whole_val = Value::per_byte(
                                 (saved.max(0.0) * defense_uses as f64 + whole_ssd).max(0.0),
                                 bytes,
                             );
                             whole_resident_defense = Some(whole_val);
                             let mut val = whole_val;
-                            if let Some((below, evict_saved, evict_bytes)) = marginal_evict {
-                                let block_ssd = eviction_ssd_seconds(plan, below, current);
+                            if let Some((below, host_slots, evict_saved, evict_bytes)) = marginal_evict {
+                                let block_ssd = eviction_ssd_seconds(plan, below, current, host_slots);
                                 let block_gs_val = Value::per_byte(
                                     (evict_saved * defense_uses as f64 + block_ssd).max(0.0),
                                     evict_bytes,
@@ -2454,8 +2452,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             // `marginal_evict_defense_gs` on `bank_uses`
                             // commensurate with `GraphSlots`'s `prompt_groups`.
                             let partial_val = if let Some(plan) = self.expert_bank_plan() {
-                                if let Some((below, evict_saved, evict_bytes)) = marginal_evict {
-                                    let block_ssd = eviction_ssd_seconds(plan, below, bank.slots());
+                                if let Some((below, host_slots, evict_saved, evict_bytes)) = marginal_evict {
+                                    let block_ssd = eviction_ssd_seconds(plan, below, bank.slots(), host_slots);
                                     marginal_evict_defense_gs = Some(Value::per_byte(
                                         (evict_saved * bank_uses.max(1) as f64 + block_ssd).max(0.0),
                                         evict_bytes,
@@ -2551,6 +2549,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 } else if free_base >= plan.ceiling && hold_without >= current {
                     (Some(Value::NONE), Some(Value::NONE))
                 } else {
+                    // On discrete tiered devices, device-store eviction leaves
+                    // `host_slots` fixed; on UMA (`!plan.tiered()`), `host_slots`
+                    // is 0 (`HeldSlots::unified`).
+                    let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                    let host_reload_seconds = if plan.tiered() && host_slots > 0 {
+                        plan.host_charge(host_slots)
+                            .ok()
+                            .zip(read_line)
+                            .map_or(0.0, |(host_bytes, line)| line.seconds(host_bytes))
+                    } else {
+                        0.0
+                    };
                     let history_held = self.state_slabs.history_prefix_held();
                     let recurrent_held = self.state_slabs.recurrent_prefix_held();
                     let min_history_path_bytes = prefix
@@ -2560,7 +2570,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 / u128::from(v.total_history_tokens)) as u64
                         });
                     let lo_slots = if hold_without < current { hold_without } else { free_base };
-                    let lo_held = plan.held_slots_runtime(lo_slots, host_beside(plan, lo_slots));
+                    let lo_held = plan.held_slots_runtime(lo_slots, host_slots);
                     if let Some(at_lo) = self.decode_step_seconds(&lo_held)? {
                         // Price the physically surrendered victim extent:
                         // - `GraphSlots` (`evicts_graph_slots = true`) releases whole
@@ -2620,7 +2630,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             let Some(bytes) = std::num::NonZeroU64::new(surrendered) else {
                                 return Ok((Value::NONE, hi_slots));
                             };
-                            let victim_held = plan.held_slots_runtime(hi_slots, host_beside(plan, hi_slots));
+                            let victim_held = plan.held_slots_runtime(hi_slots, host_slots);
                             let at_victim = self
                                 .decode_step_seconds(&victim_held)?
                                 .expect("cached decode_price is available");
@@ -2643,7 +2653,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 } else {
                                     uses.max(1)
                                 };
-                                let ssd_cost = eviction_ssd_seconds(plan, lo_slots, hi_slots);
+                                let ssd_cost = eviction_ssd_seconds(plan, lo_slots, hi_slots, host_slots);
                                 let net_saved_total = (saved * effective_uses as f64 + ssd_cost).max(0.0);
                                 let mut val = Value::per_byte(net_saved_total, bytes);
                                 if defending_whole && !evicts_graph_slots {
@@ -2657,14 +2667,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             // accelerates every future decode step across all turns when
                             // competing against idle `GraphSlots` (`evicts_graph_slots`).
                             // Against active `Prefix` (`!evicts_graph_slots`), keep the
-                            // per-turn horizon `uses` so transient idle excursions never
-                            // wipe deep conversation history.
+                            // per-turn horizon `uses` AND deduct measured `HostTier` SSD
+                            // reload cost so transient idle excursions never wipe deep
+                            // conversation history or thrash a warm `HostTier`.
                             let effective_uses = if evicts_graph_slots && !plan.whole_at(lo_slots) && plan.whole_at(hi_slots) {
                                 bank_uses.max(uses).max(1)
                             } else {
                                 uses.max(1)
                             };
-                            Ok((Value::recompute(saved, effective_uses, bytes), hi_slots))
+                            let teardown_penalty = if !evicts_graph_slots
+                                && hi_slots > current
+                                && !plan.whole_at(current)
+                                && plan.whole_at(hi_slots)
+                            {
+                                host_reload_seconds
+                            } else {
+                                0.0
+                            };
+                            let net_saved_total = (saved * effective_uses as f64 - teardown_penalty).max(0.0);
+                            Ok((Value::per_byte(net_saved_total, bytes), hi_slots))
                         };
                         let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                         let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
@@ -2751,7 +2772,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                     if let Some(total_surrendered) =
                                         std::num::NonZeroU64::new(releasable_gs.saturating_add(prefix_needed))
                                     {
-                                        let whole_held = plan.held_slots_runtime(combined_hi, host_beside(plan, combined_hi));
+                                        let whole_held = plan.held_slots_runtime(combined_hi, host_slots);
                                         let at_whole = self
                                             .decode_step_seconds(&whole_held)?
                                             .expect("cached decode_price is available");
@@ -2759,9 +2780,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                         if saved > 0.0 {
                                             let cliff_val_gs = Value::recompute(saved, bank_uses.max(1), total_surrendered);
                                             gs_val = gs_val.max(cliff_val_gs);
-                                            let cliff_val_prefix =
-                                                Value::recompute(saved, prefix_bank_uses.max(1), total_surrendered);
-                                            prefix_val = prefix_val.max(cliff_val_prefix);
+                                            let teardown_penalty = if combined_hi > current && !plan.whole_at(current) {
+                                                host_reload_seconds
+                                            } else {
+                                                0.0
+                                            };
+                                            let net_saved_prefix =
+                                                (saved * prefix_bank_uses.max(1) as f64 - teardown_penalty).max(0.0);
+                                            if net_saved_prefix > 0.0 {
+                                                let cliff_val_prefix = Value::per_byte(net_saved_prefix, total_surrendered);
+                                                prefix_val = prefix_val.max(cliff_val_prefix);
+                                            }
                                         }
                                     }
                                 }

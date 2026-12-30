@@ -3443,11 +3443,6 @@ impl ExecutionPlan {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_host_admitted(&mut self, slots: u64) {
-        self.load.bank.as_mut().expect("a tiered plan holds its bank").host_admitted = slots;
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_test_prefill_idle_class_bytes(&mut self, bytes: u64) {
         if let Some(bank) = self.load.bank.as_mut() {
             bank.prefill_idle_class_bytes = bytes;

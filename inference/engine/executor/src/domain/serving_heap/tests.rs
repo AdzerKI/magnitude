@@ -5288,55 +5288,6 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(filler);
     }
 
-    #[test]
-    fn a_bank_is_priced_beside_the_tier_its_shrink_grows() {
-        use crate::domain::ProgramFamily;
-        use crate::domain::fixtures::{banked_routed_fixture, fake_bank, misses_uniform_layers};
-
-        let priced = |whole: bool, tier: fn(u64, u64) -> (u64, u64)| {
-            let (mut domain, mut bindings) = banked_routed_fixture(196_608, 4, 16, 4);
-            let slots = domain.family.expert_bank().unwrap().slots();
-            let max_slots = domain.expert_bank_plan().unwrap().max_slots();
-            let (host_slots, admitted) = tier(max_slots, max_slots - slots);
-            domain.set_test_host_admitted(admitted);
-            fake_bank(&domain).set_host_slots(host_slots);
-            fake_bank(&domain).set_all_whole(whole);
-            crate::domain::fixtures::count_decode(&mut domain, misses_uniform_layers(4, 16, 10));
-            let costs = crate::domain::fixtures::load_costs(domain.expert_bank_plan());
-            let link = magnitude_cost_model::ReadLine::new(1e-5, 1e-10).unwrap();
-            let experts = Some(crate::ExpertMeasures {
-                lines: crate::assessment::Priced::Measured(std::sync::Arc::from([])),
-                read: crate::assessment::Priced::Measured(crate::domain::fixtures::READ),
-                pass: crate::assessment::Priced::Pending(crate::assessment::PendingPrices::standing(
-                    crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required),
-                )),
-                tier_copy: crate::assessment::Priced::Measured(Some(crate::assessment::TierCopyCosts {
-                    blocks: 8,
-                    whole_seconds: 0.001,
-                    stall_share: 0.1,
-                    transfer: link,
-                    back: link,
-                    concurrent_host_byte_seconds: None,
-                    concurrent_dma_byte_seconds: None,
-                    routed_zerocopy_byte_seconds: None,
-                })),
-                convert: crate::assessment::Priced::Measured(None),
-            });
-            domain.measure_load(crate::LoadMeasures { costs: Ok(costs), experts }, &mut bindings).unwrap();
-            domain.served.borrow_mut().prompt_groups = 1;
-            domain.served.borrow_mut().decode_steps = 100;
-            domain.value_cache(None).unwrap();
-            domain.resources.ledgers().device().estimate().bank_value()
-        };
-        for whole in [false, true] {
-            let warm = priced(whole, |max_slots, _| (max_slots, max_slots));
-            let growing = priced(whole, |max_slots, lacked| (lacked, max_slots));
-            let short = priced(whole, |_, lacked| (lacked, lacked));
-            assert_eq!(growing, warm, "whole {whole}");
-            assert!(short > warm, "whole {whole}: {short:?} against {warm:?}");
-        }
-    }
-
     /// Regression for GitHub Issue #704 (comment #7944158604):
     /// After sustained multi-turn decoding (15K+ lifetime cumulative
     /// `decode_steps` / `decode_rows` on a partial streamed MoE bank),
