@@ -3645,40 +3645,6 @@ fn observed_decode_steps_and_per_prompt_prefix_horizon_prevent_bank_sawtooth() {
     }
 }
 
-/// Speculative multi-row decode rounds (`decode_rows > decode_steps`) must scale
-/// `CacheKind::Bank`'s `bank_uses` in `value_cache` proportionally to evaluated
-/// decode rows rather than under-counting each 8-row verify round as 1 step.
-#[test]
-fn speculative_decode_rows_scale_bank_valuation() {
-    use crate::domain::fixtures::{misses_at, price_growth};
-
-    for backend in bank_backends() {
-        let (mut domain, mut bindings) = banked(backend, 6, 4);
-        let ledger = domain.resources.ledgers().device().clone();
-        let start = Instant::now();
-        read(&ledger, start + Duration::from_millis(100));
-        read(&ledger, start + Duration::from_millis(200));
-
-        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
-
-        domain.served.borrow_mut().prompt_groups = 1;
-        domain.served.borrow_mut().decode_steps = 10;
-        domain.served.borrow_mut().decode_rows = 10;
-        domain.value_cache(None).unwrap();
-        let plain_per_byte = ledger.estimate().bank_value().seconds_per_byte();
-        assert!(plain_per_byte > 0.0, "{backend:?}: bank must have positive value");
-
-        domain.served.borrow_mut().decode_rows = 80;
-        domain.value_cache(None).unwrap();
-        let spec_per_byte = ledger.estimate().bank_value().seconds_per_byte();
-        let ratio = spec_per_byte / plain_per_byte;
-        assert!(
-            (ratio - 8.0).abs() < 1e-6,
-            "{backend:?}: 8x speculative decode_rows must scale bank valuation 8x (got ratio {ratio:.4})"
-        );
-    }
-}
-
 /// Regression for #416: `VisionGraphPool` idle slots must:
 /// 1. Release idle slots from other patch classes in `provision_vision` before
 ///    growing a different class (no cross-class accumulation across images).
@@ -5338,7 +5304,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
 
     /// Regression for GitHub Issue #704 (comment #7944158604):
     /// After sustained multi-turn decoding (15K+ lifetime cumulative
-    /// `decode_steps` / `decode_rows` on a partial streamed MoE bank),
+    /// `decode_steps` on a partial streamed MoE bank),
     /// `bank.value(...)` MUST stay on the commensurate per-turn horizon
     /// (`prefix_bank_uses = bank_uses / max(prompt_groups, requests)`), never
     /// unbounded lifetime `bank_uses`. Otherwise `plan_relief_excluding` and
@@ -5408,7 +5374,6 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             s.prompt_groups = 1;
             s.requests = 1;
             s.decode_steps = 500;
-            s.decode_rows = 500;
         }
         domain.value_cache(None).unwrap();
         let per_turn_bank_spb = ledger.estimate().bank_value().seconds_per_byte();
@@ -5422,7 +5387,6 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             s.prompt_groups = 1;
             s.requests = 30;
             s.decode_steps = 15_000;
-            s.decode_rows = 15_000;
         }
 
         // Fill free room without crossing `bank_free` (so all partial `Bank`

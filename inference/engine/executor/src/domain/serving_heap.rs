@@ -954,10 +954,6 @@ pub(super) fn apply_prefix_valuation(
 pub(super) struct Served {
     /// Decode rounds: used for drafter-yield streaks and round-level counters.
     decode_steps: u64,
-    /// Decode target rows evaluated across completed `WorkKind::Generation`
-    /// launches (1 per plain decode round, `verify_rows` per speculative
-    /// verify round), commensurate with single-row `DecodePrice::step`.
-    decode_rows: u64,
     /// Multi-place prompt groups opened: warm `GraphSlots` save their rebuild.
     pub(super) prompt_groups: u64,
     /// Total requests served by this load (including short prefix-hit turns
@@ -997,13 +993,6 @@ pub(super) struct Served {
 }
 
 impl Served {
-    /// Record target rows evaluated by a completed `WorkKind::Generation`
-    /// launch so speculative multi-row verify rounds weight `CacheKind::Bank`
-    /// commensurately with single-row `DecodePrice::step`.
-    pub(super) fn record_decode_rows(&mut self, rows: u64) {
-        self.decode_rows = self.decode_rows.saturating_add(rows);
-    }
-
     /// Record an observed multi-row prefill forward (`tokens > 1`, positive
     /// finite wall `seconds`) into the token-weighted EWMA of prefill cost so
     /// deep/streamed prefix valuation tracks real recompute time rather than an
@@ -2313,7 +2302,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let prior = self.prior()?;
             let prior_turn_steps = prior.decode_steps().min(prior.region_rows).max(1);
             let bank_uses = if served_snapshot.decode_steps > 0 {
-                served_snapshot.decode_rows.max(served_snapshot.decode_steps)
+                served_snapshot.decode_steps
             } else if served_snapshot.prompt_groups > 0 {
                 prior_turn_steps
             } else {

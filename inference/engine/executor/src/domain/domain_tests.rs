@@ -223,6 +223,31 @@ fn a_verify_pass_times_the_host_turn_its_overhead_prices() {
     }
 }
 
+#[test]
+fn a_verify_pass_uses_the_bank_as_one_step_however_many_rows_it_runs() {
+    let value = |kind: WorkKind, rows: usize| {
+        let (mut domain, mut bindings) = banked(bank_backends()[0], 6, 4);
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        let request = RequestId(72);
+        open(&mut domain, &mut bindings, request);
+        let mut operation = forward(request, 0);
+        if let Operation::Forward { tokens, committed, .. } = &mut operation {
+            *tokens = vec![crate::TokenId(1); rows];
+            *committed = rows;
+        }
+        let mut flight = submit_reserved_target(&mut domain, bindings, vec![operation]);
+        flight.work.requests[0].3 = kind;
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(rows)).unwrap();
+        domain.served_round(true);
+        domain.value_cache(None).unwrap();
+        domain.resources.ledgers().device().estimate().bank_value().seconds_per_byte()
+    };
+    let plain = value(WorkKind::Decode, 1);
+    assert!(plain > 0.);
+    assert_eq!(value(WorkKind::Verify, 2), plain);
+}
+
 /// A verify pass is known by its form: rows verified past its exact row,
 /// or, on a load that fronts, a selecting decode entering no head behind
 /// it, however few rows its chain left it; a front pass enters the head.
