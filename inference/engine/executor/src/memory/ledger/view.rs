@@ -244,6 +244,10 @@ impl Ledger {
         self.state().pool_prefix_yields_to_bank(PoolKey::of(class, self.rank))
     }
 
+    pub(crate) fn prefix_funds_bank(&self) -> bool {
+        self.state().prefix_funds_bank()
+    }
+
     /// Last published marginal `CacheKind::Bank` per-byte [`Value`] against
     /// `CacheKind::Prefix`, if any.
     pub(crate) fn bank_marginal_prefix_value(&self) -> Option<Value> {

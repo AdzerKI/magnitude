@@ -4990,6 +4990,54 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
     }
 
+    #[test]
+    fn a_prefix_gives_way_only_where_its_bytes_buy_the_bank_time() {
+        use crate::domain::fixtures::{banked_of, fixture_with_state_block_granules, limits, tiny_definition};
+        use crate::memory::ledger::{CacheKind, CacheReclaimer, LocalReclaimer, Reclaim, ReclaimOutcome, Value};
+
+        let backend = seismic::BackendName::Cpu;
+        let base = fixture_with_state_block_granules(
+            tiny_definition(),
+            limits(512, 1, false),
+            crate::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let (domain, _bindings) = banked_of(base, backend, 4, 2);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+        let read = |after: u64, free: u64| {
+            ledger.read(
+                ledger.sampled(start + Duration::from_millis(after)),
+                Reading::device(total, free, NO_LAG).with_cache_reserve(row * 4),
+            );
+        };
+        read(100, total - ledger.estimate().allocated());
+        read(200, total - ledger.estimate().allocated());
+        let per_byte = |seconds: f64| Value::per_byte(seconds, std::num::NonZeroU64::new(row).unwrap());
+
+        read(300, 0);
+        ledger.set_bank_marginal_value(Some(per_byte(1.0)));
+        assert!(!domain.prefix_exceeds_bank_headroom(), "no prefix is held");
+
+        read(400, total - ledger.estimate().allocated());
+        let kept = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+        let prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                row,
+                Reclaim::Backed(std::sync::Arc::downgrade(&kept) as std::sync::Weak<dyn CacheReclaimer>),
+            )
+            .expect("the prefix fits");
+        read(500, 0);
+        for (bank, held, gives_way) in [(0.0, 0.0, false), (1.0, 2.0, false), (1.0, 0.5, true)] {
+            ledger.set_bank_marginal_value(Some(per_byte(bank)));
+            prefix.value(per_byte(held));
+            assert_eq!(domain.prefix_exceeds_bank_headroom(), gives_way, "bank={bank} prefix={held}");
+        }
+    }
+
     /// Regression for the `yield -> grow to whole -> forced_restore -> shrink`
     /// oscillation loop:
     /// 1. Yielding the drafter on a partial bank and then reaching

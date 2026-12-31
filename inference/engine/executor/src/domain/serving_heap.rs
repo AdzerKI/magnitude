@@ -1724,11 +1724,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return false;
         };
-        let dev_est = self.resources.ledgers().device().estimate();
+        let device = self.resources.ledgers().device();
+        let dev_est = device.estimate();
         let dev_ceiling = dev_est.bank_hold_ceiling();
         let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
         let over_limit = dev_est.held_now() > dev_limit || dev_est.bank_reserve_excess() > 0;
-        over_limit && (self.is_bank_whole_resident(bank) || dev_est.prefix_yields_to_bank())
+        over_limit && (self.is_bank_whole_resident(bank) || device.prefix_funds_bank())
     }
 
     /// Synchronously reclaim yielding caches (`Spare`, `GraphSlots`, `Table`,

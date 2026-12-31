@@ -557,6 +557,10 @@ impl State {
         prefix_rel.saturating_add(unlocked_spare)
     }
 
+    pub(super) fn prefix_funds_bank(&self) -> bool {
+        self.bank_value_for(CacheKind::Prefix).is_some_and(|bank| bank > Value::NONE) && self.yielding_prefix() > 0
+    }
+
     fn releasable_pooled_caches_filtered(&self, only_yielding: bool) -> (u64, u64, u64) {
         let total_prefix = self.cache_of[CacheKind::Prefix.index()];
         let total_spare = self.cache_of[CacheKind::Spare.index()];
